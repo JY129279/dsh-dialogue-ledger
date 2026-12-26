@@ -21,7 +21,7 @@ export const name = 'dialogue-ledger'
 // here so Cordis waits for those services before applying the plugin; actively
 // reading an uninjected service throws on the live host.
 export const inject = ['tools', 'connection', 'workspaceRegistry', 'sessions', 'sessionPersistence', 'agents']
-export const version = '2.2.0'
+export const version = '2.2.1'
 
 function resolveDbPath(config) {
   let configured = typeof config.dbPath === 'string' ? config.dbPath.trim() : ''

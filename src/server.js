@@ -35,7 +35,7 @@ function layersFrom(v, fallback = ['summary', 'core', 'body']) {
 }
 
 /** Authenticated same-origin DSH Host API for the browser half and its HTTP tests. */
-export function registerHttpApi(ctx, hub, manager, version = '2.2.0', organizer = null) {
+export function registerHttpApi(ctx, hub, manager, version = '2.2.1', organizer = null) {
   const connection = ctx.get?.('connection') ?? ctx.connection
   if (!connection?.fetch || typeof connection.fetch.register !== 'function') {
     console.warn('[dialogue-ledger] Host fetch API unavailable; UI routes were not registered')

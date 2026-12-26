@@ -1,6 +1,6 @@
 {
   "name": "dsh-dialogue-ledger",
-  "version": "2.2.0",
+  "version": "2.2.1",
   "description": "逐语：DSH 内可拖拽的多数据库对话档案柜。完整保存对话过程，按目录暗号分层读取；并行 AI 整理并由 AI 先筛选值得留存的对话轮次，写入先预览后逐项备份，支持一次确认多条，并统一管理会话删除与留存提醒。",
   "license": "MIT",
   "private": false,
@@ -16,7 +16,7 @@
     "./package.json": "./package.json"
   },
   "files": [
-    "index.js", "src", "scripts/check.mjs", "vendor/dsh-chat-prune-upstream/lib", "vendor/dsh-chat-prune-upstream/LICENSE", "vendor/dsh-chat-prune-upstream/MODIFICATIONS.md", "client.js", "locale/*.json", "cordis.patch.yml", "icon.svg", "README.md", "docs", "LICENSE"
+    "index.js", "src", "scripts/check.mjs", "vendor/dsh-chat-prune-upstream/lib", "vendor/dsh-chat-prune-upstream/package.json", "vendor/dsh-chat-prune-upstream/LICENSE", "vendor/dsh-chat-prune-upstream/MODIFICATIONS.md", "client.js", "locale/*.json", "cordis.patch.yml", "icon.svg", "README.md", "docs", "LICENSE"
   ],
   "scripts": {
     "test": "node --test test/*.test.mjs",
