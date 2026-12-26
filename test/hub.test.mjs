@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test from 'node:test'
 import { LedgerHub, summarizeEvents } from '../src/hub.js'
+import { LedgerStore } from '../src/store.js'
 import { ConversationManager } from '../src/manager.js'
 import { createLedgerTools } from '../src/tools.js'
 import { registerHttpApi, API_BASE } from '../src/server.js'
@@ -53,6 +54,65 @@ test('multiple independent SQLite databases and virtual folders; drag only chang
     t.hub.refresh(db.id)
     assert.equal(t.hub.store(db.id).getStats().schema_version, 2)
   } finally { t.close() }
+})
+
+test('database settings update in place; relocation copies a live archive, refuses overwrite, and survives restart', async () => {
+  const t = setup('settings-relocate')
+  let reopened = null
+  try {
+    const db = t.hub.createDatabase({ name: '旧名称', description: '旧说明', keywords: ['原关键词', '台账'] })
+    const folder = t.hub.catalog.createFolder({ name: '归档目录' })
+    const originalPath = db.db_path
+    t.hub.catalog.setPolicy('s1', { ai_enabled: true, allowed_db_ids: [db.id] })
+    const request = t.hub.createSaveRequest('s1', { databaseId: db.id, turns: [1], title: '迁移前存档' })
+    const saved = await t.hub.archiveRequest('s1', request.id, async () => ({ header: { title: '迁移测试' }, events: conversation() }))
+    const roundId = saved.rounds[0].id
+    const beforeStats = t.hub.store(db.id).getStats(null)
+
+    // The edit dialog sends only display metadata. Identity, location, keywords and content remain intact.
+    const updated = t.hub.catalog.updateDatabase(db.id, { name: '新名称', description: '新说明', folderId: folder.id })
+    assert.equal(updated.id, db.id); assert.equal(updated.code, db.code); assert.equal(updated.name, '新名称')
+    assert.equal(updated.description, '新说明'); assert.equal(updated.folder_id, folder.id); assert.equal(updated.db_path, originalPath)
+    assert.deepEqual(updated.keywords, ['原关键词', '台账'])
+    assert.equal(t.hub.readRound('s1', roundId, ['body']).user_text, '请分析项目怎样部署，并查一下官方文档。')
+
+    // Relocation creates missing parent directories, keeps the old file, and switches reads to the new snapshot.
+    const target = join(t.dir, 'new', 'nested', 'relocated.sqlite3')
+    const moved = t.hub.relocateDatabase(db.id, target)
+    assert.equal(moved.db_path, target); assert.equal(moved.name, '新名称'); assert.equal(existsSync(target), true); assert.equal(existsSync(originalPath), true)
+    assert.equal(t.hub.store(db.id).getStats(null).schema_version, beforeStats.schema_version)
+    assert.equal(t.hub.readRound('s1', roundId, ['body']).user_text, '请分析项目怎样部署，并查一下官方文档。')
+    assert.equal(t.hub.search('s1', { query: 'Docker Compose' }).count >= 1, true)
+
+    // Existing destinations are never overwritten, and the live database stays usable at its current path.
+    const occupied = join(t.dir, 'occupied.db'); writeFileSync(occupied, 'do-not-touch')
+    assert.throws(() => t.hub.relocateDatabase(db.id, occupied), (e) => e.code === 'RELOCATION_TARGET_EXISTS' && /拒绝覆盖/.test(e.message))
+    assert.equal(readFileSync(occupied, 'utf8'), 'do-not-touch'); assert.equal(t.hub.catalog.getDatabase(db.id).db_path, target)
+    assert.throws(() => t.hub.relocateDatabase(db.id, 'relative.sqlite3'), (e) => e.code === 'ABSOLUTE_PATH_REQUIRED')
+    assert.throws(() => t.hub.relocateDatabase(db.id, join(t.dir, 'new', 'not-a-database.txt')), (e) => e.code === 'BAD_DATABASE_EXTENSION')
+    assert.equal(t.hub.relocateDatabase(db.id, target).db_path, target)
+    assert.equal(t.hub.readRound('s1', roundId, ['body']).id, roundId)
+    // The old file is a real, independently readable snapshot rather than a renamed or deleted source.
+    const oldSnapshot = new LedgerStore(originalPath)
+    try {
+      assert.equal(oldSnapshot.getStats(null).schema_version, beforeStats.schema_version)
+      assert.equal(oldSnapshot.readRound(roundId, ['body']).user_text, '请分析项目怎样部署，并查一下官方文档。')
+    } finally { oldSnapshot.close() }
+
+    // A fresh host process discovers the edited metadata and relocated database from the catalog.
+    t.hub.close()
+    reopened = new LedgerHub({ home: t.dir })
+    const persisted = reopened.catalog.getDatabase(db.id)
+    assert.equal(persisted.name, '新名称'); assert.equal(persisted.description, '新说明'); assert.equal(persisted.db_path, target)
+    assert.equal(persisted.folder_id, folder.id); assert.deepEqual(persisted.keywords, ['原关键词', '台账'])
+    assert.equal(reopened.readRound('s1', roundId, ['body']).user_text, '请分析项目怎样部署，并查一下官方文档。')
+    assert.equal(reopened.store(db.id).getStats(null).schema_version, beforeStats.schema_version)
+    assert.equal(existsSync(originalPath), true)
+  } finally {
+    try { reopened?.close() } catch {}
+    try { t.hub.close() } catch {}
+    rmSync(t.dir, { recursive: true, force: true })
+  }
 })
 
 test('per-conversation AI access is default-off and allowed databases are invisible in other conversations', () => {
@@ -222,6 +282,120 @@ test('automatic mode only archives events at/after its per-session effective pos
   } finally { t.close() }
 })
 
+test('one batch confirmation applies multiple pending writes with a separate verified backup per item', async () => {
+  const t = setup('batch')
+  try {
+    const db = t.hub.createDatabase({ name: '批量确认库' })
+    t.hub.catalog.setPolicy('s1', { ai_enabled: true, allowed_db_ids: [db.id] })
+    const events = conversation()
+    const req = t.hub.createSaveRequest('s1', { databaseId: db.id, turns: [1, 2] })
+    await t.hub.archiveRequest('s1', req.id, async () => ({ header: {}, events }))
+    const rounds = t.hub.store(db.id).db.prepare('SELECT id, turn_no FROM rounds WHERE session_id=? ORDER BY turn_no').all('s1')
+    assert.equal(rounds.length, 2)
+    const r1 = rounds[0].id; const r2 = rounds[1].id
+    const organize1 = t.hub.proposeOrganize('s1', {
+      database_code: db.code, round_id: r1, title: '部署方案', summary: '采用 Docker Compose 部署。', core_conclusion: 'Docker Compose', keywords: ['部署', 'Compose'],
+      entries: [{ kind: 'method', title: '部署工具', content: '使用 Docker Compose。' }, { kind: 'fact', title: '官方建议', content: '官方文档建议使用 Docker Compose。' }],
+    })
+    const organize2 = t.hub.proposeOrganize('s1', {
+      database_code: db.code, round_id: r2, title: '回答偏好', summary: '用户喜欢简洁回答。', core_conclusion: '保持简洁', keywords: ['偏好', '简洁'],
+      entries: [{ kind: 'preference', title: '回答简洁', content: '用户希望回答简洁。' }],
+    })
+    const add = t.hub.proposeWrite('s1', {
+      database_code: db.code, action: 'upsert', reason: '补充一条事实',
+      entries: [{ round_id: r1, kind: 'fact', title: '补充事实', content: '这条由批量确认写入。' }],
+    })
+    const ids = [add.operation.id, organize1.operation.id, organize2.operation.id]
+    assert.ok(ids.every((id) => t.hub.catalog.getOperation(id).status === 'pending'))
+    assert.equal(t.hub.catalog.listBackups().length, 0)
+    assert.equal(t.hub.store(db.id).listRoundEntries(r1).length + t.hub.store(db.id).listRoundEntries(r2).length, 0)
+
+    // Validation covers the entire selection before writing anything.
+    assert.throws(() => t.hub.confirmOperations('s2', [ids[0]]), (e) => e.code === 'WRONG_SESSION' && e.status === 403)
+    assert.throws(() => t.hub.confirmOperations('s1', [ids[0], 'op_missing']), (e) => e.code === 'OPERATION_NOT_FOUND' && e.status === 404)
+    assert.throws(() => t.hub.confirmOperations('s1', []), (e) => e.code === 'IDS_REQUIRED')
+    assert.ok(ids.every((id) => t.hub.catalog.getOperation(id).status === 'pending'))
+    assert.equal(t.hub.catalog.listBackups().length, 0)
+
+    // A duplicated ID in the same click is de-duplicated; every item reports its own result.
+    const done = t.hub.confirmOperations('s1', [ids[0], ids[1], ids[0], ids[2]])
+    assert.deepEqual({ total: done.total, applied: done.applied, failed: done.failed, skipped: done.skipped }, { total: 3, applied: 3, failed: 0, skipped: 0 })
+    assert.deepEqual(done.results.map((r) => r.id), ids)
+    assert.ok(done.results.every((r) => r.applied === true && r.status === 'applied' && r.skipped === false && r.backup_id))
+    assert.equal(new Set(done.results.map((r) => r.backup_id)).size, 3)
+    const backups = t.hub.catalog.listBackups()
+    assert.equal(backups.length, 3)
+    for (const result of done.results) {
+      const backup = backups.find((b) => b.id === result.backup_id)
+      assert.ok(backup); assert.equal(existsSync(backup.path), true)
+      assert.equal(createHash('sha256').update(readFileSync(backup.path)).digest('hex'), backup.checksum)
+      assert.equal(t.hub.catalog.getOperation(result.id).status, 'applied')
+      assert.equal(t.hub.catalog.getOperation(result.id).backup_id, result.backup_id)
+    }
+    assert.equal(t.hub.readRound('s1', r1, ['summary']).title, '部署方案')
+    assert.equal(t.hub.readRound('s1', r2, ['summary']).title, '回答偏好')
+    assert.equal(t.hub.store(db.id).listRoundEntries(r1).length, 3)
+    assert.equal(t.hub.store(db.id).listRoundEntries(r2).length, 1)
+
+    // Clicking again or replaying a stale tab is harmless: applied rows are skipped, never rewritten.
+    const late = t.hub.proposeWrite('s1', {
+      database_code: db.code, action: 'upsert', reason: '第二批',
+      entries: [{ round_id: r2, kind: 'fact', title: '第二批事实', content: '第二批也只需确认一次。' }],
+    }).operation
+    const again = t.hub.confirmOperations('s1', [ids[0], late.id])
+    assert.deepEqual({ total: again.total, applied: again.applied, failed: again.failed, skipped: again.skipped }, { total: 2, applied: 1, failed: 0, skipped: 1 })
+    assert.equal(again.results[0].id, ids[0]); assert.equal(again.results[0].skipped, true); assert.equal(again.results[0].applied, true)
+    assert.equal(again.results[1].id, late.id); assert.equal(again.results[1].applied, true)
+    assert.equal(t.hub.catalog.getOperation(ids[0]).backup_id, done.results.find((r) => r.id === ids[0]).backup_id)
+    assert.equal(t.hub.catalog.listBackups().length, 4)
+    assert.equal(t.hub.store(db.id).listRoundEntries(r2).length, 2)
+
+    // Turning on per-conversation trust as part of a batch affects only that conversation and still backs up.
+    const trusted = t.hub.proposeWrite('s1', {
+      database_code: db.code, action: 'upsert', reason: '信任批次',
+      entries: [{ round_id: r2, kind: 'fact', title: '信任批次事实', content: '确认本批时开启信任模式。' }],
+    }).operation
+    const trustedBatch = t.hub.confirmOperations('s1', [trusted.id], { trustMode: true })
+    assert.equal(trustedBatch.applied, 1); assert.equal(t.hub.catalog.getPolicy('s1').trust_mode, true)
+    assert.equal(t.hub.catalog.getPolicy('s2').trust_mode, false)
+    const automatic = t.hub.proposeWrite('s1', {
+      database_code: db.code, action: 'upsert', reason: '信任后的自动写入',
+      entries: [{ round_id: r2, kind: 'fact', title: '信任后的自动事实', content: '之后仍先备份再写入。' }],
+    })
+    assert.equal(automatic.applied, true); assert.equal(automatic.trusted_mode, true); assert.ok(automatic.operation.backup_id)
+    assert.equal(t.hub.catalog.listBackups().length, 6)
+  } finally { t.close() }
+})
+
+test('a failed item in a batch keeps its backup and error without rolling back other successful writes', async () => {
+  const t = setup('batch-partial')
+  try {
+    const db = t.hub.createDatabase({ name: '部分失败库' })
+    t.hub.catalog.setPolicy('s1', { ai_enabled: true, allowed_db_ids: [db.id] })
+    const req = t.hub.createSaveRequest('s1', { databaseId: db.id, turns: [1] })
+    const saved = await t.hub.archiveRequest('s1', req.id, async () => ({ header: {}, events: conversation() }))
+    const rid = saved.rounds[0].id
+    const first = t.hub.proposeWrite('s1', { database_code: db.code, action: 'upsert', entries: [{ round_id: rid, kind: 'fact', title: '先写的好条目', content: '应该成功。' }] }).operation
+    const bad = t.hub.proposeWrite('s1', { database_code: db.code, action: 'upsert', entries: [{ round_id: rid, kind: 'fact', title: '原本有效', content: '稍后模拟失效的轮次引用。' }] }).operation
+    const last = t.hub.proposeWrite('s1', { database_code: db.code, action: 'upsert', entries: [{ round_id: rid, kind: 'fact', title: '后写的好条目', content: '也应成功。' }] }).operation
+    t.hub.catalog.db.prepare('UPDATE operations SET payload_json=? WHERE id=?').run(JSON.stringify({ entries: [{ round_id: 'rd_missing', kind: 'fact', title: '坏引用', content: '无法应用。' }] }), bad.id)
+    const report = t.hub.confirmOperations('s1', [first.id, bad.id, last.id])
+    assert.deepEqual({ applied: report.applied, failed: report.failed, skipped: report.skipped }, { applied: 2, failed: 1, skipped: 0 })
+    assert.equal(report.results.find((r) => r.id === first.id).status, 'applied')
+    assert.equal(report.results.find((r) => r.id === last.id).status, 'applied')
+    const failed = report.results.find((r) => r.id === bad.id)
+    assert.equal(failed.status, 'failed'); assert.equal(failed.applied, false); assert.match(failed.error, /rd_missing|不存在/)
+    assert.ok(failed.backup_id)
+    const stored = t.hub.catalog.getOperation(bad.id)
+    assert.equal(stored.status, 'failed'); assert.equal(stored.backup_id, failed.backup_id); assert.match(stored.error, /rd_missing|不存在/)
+    const backups = t.hub.catalog.listBackups()
+    assert.equal(backups.length, 3)
+    assert.ok(backups.every((b) => existsSync(b.path)))
+    const titles = t.hub.store(db.id).listRoundEntries(rid).map((e) => e.title).sort()
+    assert.deepEqual(titles, ['先写的好条目', '后写的好条目'])
+  } finally { t.close() }
+})
+
 test('HTTP API is same-origin registered, enforces confirm/trust backup, and keeps browser user search unrestricted', async () => {
   const t = setup('http')
   try {
@@ -255,5 +429,41 @@ test('HTTP API is same-origin registered, enforces confirm/trust backup, and kee
     const tools = createLedgerTools({ ctx, hub: t.hub, config: {} }); assert.deepEqual(tools.map((x) => x.name), ['ledger_catalog', 'ledger_browse', 'ledger_read', 'ledger_search', 'ledger_requests', 'ledger_archive_request', 'ledger_organize', 'ledger_write', 'ledger_status'])
     const readDenied = JSON.parse((await tools.find((x) => x.name === 'ledger_read').execute({ round_id: rid, layers: ['body'] }, { agent: { session: { id: 's1' } } })).text)
     assert.equal(readDenied.ok, false)
+  } finally { t.close() }
+})
+
+test('HTTP batch confirmation checks session ownership and applies all selected writes in one request', async () => {
+  const t = setup('http-batch')
+  try {
+    const routes = new Map(); const disposers = []
+    const ctx = {
+      get(name) {
+        if (name === 'connection') return { fetch: { register(r) { for (const m of r.methods) routes.set(m + ' ' + r.path, r.fetch); return () => {} } } }
+        if (name === 'sessionQuery') return { readSession: async () => ({ header: {}, events: conversation() }) }
+        return undefined
+      },
+      effect(fn) { const d = fn(); if (typeof d === 'function') disposers.push(d); return d },
+    }
+    const manager = new ConversationManager({ ctx, hub: t.hub })
+    registerHttpApi(ctx, t.hub, manager, '2.0.2')
+    const call = async (method, suffix, body) => { const fn = routes.get(method + ' ' + API_BASE + suffix.split('?')[0]); assert.ok(fn, `route ${method} ${suffix}`); return fn(new Request('http://localhost' + API_BASE + suffix, { method, headers: body ? { 'content-type': 'application/json' } : undefined, body: body ? JSON.stringify(body) : undefined })) }
+    const j = async (...a) => (await call(...a)).json()
+    const db = (await j('POST', '/databases', { action: 'create', name: 'HTTP 批量库' })).database
+    await j('POST', '/policy', { session_id: 's1', ai_enabled: true, allowed_db_ids: [db.id] })
+    const req = (await j('POST', '/requests', { session_id: 's1', database_id: db.id, turns: [1] })).request
+    const saved = await t.hub.archiveRequest('s1', req.id, async () => ({ header: {}, events: conversation() })); const rid = saved.rounds[0].id
+    const op1 = t.hub.proposeOrganize('s1', { database_code: db.code, round_id: rid, title: 'HTTP 批量整理', summary: '一次确认批量写入。', core_conclusion: '批量确认', keywords: ['批量'], entries: [{ kind: 'fact', title: '整理条目', content: '通过批量接口写入。' }] }).operation
+    const op2 = t.hub.proposeWrite('s1', { database_code: db.code, action: 'upsert', entries: [{ round_id: rid, kind: 'fact', title: '追加条目', content: '也在同一批。' }] }).operation
+    const denied = await call('POST', '/operations/confirm-batch', { session_id: 'other-session', ids: [op1.id, op2.id] })
+    assert.equal(denied.status, 403); assert.equal((await denied.json()).error.code, 'WRONG_SESSION')
+    assert.equal(t.hub.catalog.getOperation(op1.id).status, 'pending'); assert.equal(t.hub.catalog.getOperation(op2.id).status, 'pending')
+    const answer = await j('POST', '/operations/confirm-batch', { session_id: 's1', ids: [op1.id, op2.id], trust_mode: false })
+    assert.equal(answer.ok, true); assert.equal(answer.applied, 2); assert.equal(answer.failed, 0); assert.equal(answer.results.length, 2)
+    assert.ok(answer.results.every((r) => r.status === 'applied' && r.backup_id))
+    assert.equal(t.hub.catalog.listBackups().length, 2)
+    assert.equal(t.hub.store(db.id).listRoundEntries(rid).length, 2)
+    const replay = await j('POST', '/operations/confirm-batch', { session_id: 's1', ids: [op1.id, op2.id] })
+    assert.equal(replay.applied, 0); assert.equal(replay.skipped, 2)
+    assert.equal(t.hub.catalog.listBackups().length, 2)
   } finally { t.close() }
 })

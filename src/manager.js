@@ -28,7 +28,17 @@ async function activityFor(ctx, sessionId) {
 }
 
 export class ConversationManager {
-  constructor({ ctx, hub }) { this.ctx = ctx; this.hub = hub }
+  constructor({ ctx, hub }) {
+    this.ctx = ctx; this.hub = hub
+    // Bound copies of the vendored upstream services. No upstream route, script
+    // or browser overlay is registered: the unified ledger UI owns all entries.
+    this.runtime = prune.createEmbeddedRuntime(ctx, { backup: true })
+    this.stopRuntime = () => {}
+  }
+
+  /** Install compressed-read interception, automatic scheduling and agent lifecycle tracking. */
+  startRuntime() { this.stopRuntime = this.runtime.start?.() ?? (() => {}); return this.stopRuntime }
+  stop() { try { this.stopRuntime() } finally { this.stopRuntime = () => {} } }
 
   async riskFor(sessionId, activity = null) {
     const archive = this.hub.catalog.archiveState(sessionId)
@@ -59,7 +69,9 @@ export class ConversationManager {
   async delete(sessionId, { acknowledged = false, backup = true, allowRunning = false } = {}) {
     const risk = await this.riskFor(sessionId)
     if (risk.requires_ack && acknowledged !== true) {
-      return { ok: false, requires_acknowledgement: true, deleted: false, risk, choices: [
+      // 提醒是已成功处理的业务回执，不是接口错误；宿主传输层用 ok:false
+      // 表示失败，所以这里保留 ok:true，并用 requires_acknowledgement 表明尚未删除。
+      return { ok: true, requires_acknowledgement: true, deleted: false, risk, choices: [
         { id: 'cancel', label: '取消删除' },
         { id: 'archive_first', label: '先保存到数据库，完成后再删除' },
         { id: 'delete_anyway', label: risk.level === 'new_content' ? '仍只保留旧记录并删除原生会话' : '不保存仍然删除' },
@@ -81,4 +93,72 @@ export class ConversationManager {
     for (const id of unique) items.push({ id, risk: await this.riskFor(id) })
     return { items, safe_ids: items.filter((x) => x.risk.level === 'safe').map((x) => x.id), blocked_ids: items.filter((x) => x.risk.level !== 'safe').map((x) => x.id), note: '未录入、录入后有新内容、失败或无法确认的项目一律列为 blocked，不能随批量一起静默删除。' }
   }
+
+  // ── Built-in storage maintenance / migration / restart ───────────────────
+  // These methods are direct adapters to the vendored MIT code. They are kept
+  // separate from delete/archive/pin, whose only public path is the guarded
+  // manager above. All advanced local calls use the same per-home mutation
+  // queue as deletion, so a compression cannot race a guarded delete.
+  async maintenanceOverview() {
+    const runtime = this.runtime
+    const [local, settings, remote, restart] = await Promise.all([
+      prune.listSessions(this.ctx),
+      runtime.maintenance.settings(),
+      runtime.sources.list(),
+      runtime.restart.status(),
+    ])
+    return {
+      compression: { afterDays: settings.afterDays, lastRun: runtime.maintenance.status() },
+      local: local.map((row) => ({
+        id: row.id, key: row.id, sourceId: 'local', sourceName: '当前 DSH 数据目录',
+        title: row.title || row.id, workspace: row.workspace || '', bytes: row.bytes ?? 0,
+        mtime: row.mtime ?? null, running: row.running === true, pinned: row.pinned === true,
+        archived: row.archived === true, compressed: row.compressed === true, missing: row.missing === true,
+      })),
+      remote: { sources: remote.sources, sessions: remote.sessions },
+      restart: { supported: restart.supported === true, restarting: restart.restarting === true, running: local.filter((row) => row.running).length },
+      capabilities: { compression: runtime.cfg && typeof runtime.maintenance.action === 'function', packages: true, sources: true, restart: restart.supported === true },
+    }
+  }
+
+  async saveCompressionSettings(afterDays) {
+    if (!Number.isInteger(afterDays)) throw new LedgerError('BAD_RETENTION', '自动压缩天数须为 0–36500 的整数；0 表示关闭')
+    return this.runtime.maintenance.saveSettings({ afterDays })
+  }
+
+  async runCompression() { return this.runtime.maintenance.runAutomatic() }
+
+  async conversationAction(sessionId, action) {
+    if (!['compress', 'decompress'].includes(action)) throw new LedgerError('BAD_ACTION', '存储动作只支持 compress / decompress')
+    if (typeof sessionId !== 'string' || !/^session-[A-Za-z0-9-]{1,192}$/.test(sessionId)) throw new LedgerError('BAD_SESSION', '会话 ID 格式无效')
+    return this.runtime.maintenance.action(sessionId, action)
+  }
+
+  async exportConversations(sessionIds) {
+    if (!Array.isArray(sessionIds) || !sessionIds.length || sessionIds.length > 1000 || new Set(sessionIds).size !== sessionIds.length) {
+      throw new LedgerError('BAD_SELECTION', '请选择 1–1000 条不同的本地会话')
+    }
+    const archive = await this.runtime.maintenance.exportSessions(sessionIds)
+    return { filename: 'dsh-conversations.dsh-chat.gz', bytes: archive.length, archive: archive.toString('base64') }
+  }
+
+  async importConversations(base64) {
+    if (typeof base64 !== 'string' || !base64.trim()) throw new LedgerError('MISSING_PACKAGE', '请选择逐语会话包')
+    const clean = base64.trim().replace(/^data:[^,]*,/, '')
+    if (!/^[A-Za-z0-9+/=\r\n]+$/.test(clean)) throw new LedgerError('BAD_PACKAGE', '会话包不是有效的 Base64 数据')
+    const archive = Buffer.from(clean, 'base64')
+    if (archive.length < 1 || archive.length > 64 * 1024 * 1024) throw new LedgerError('PACKAGE_TOO_LARGE', '会话包解压前大小须不超过 64 MiB', 413)
+    return this.runtime.maintenance.importSessions(archive)
+  }
+
+  async addSource(input) { return this.runtime.sources.add(input) }
+  async removeSource(sourceId) { return this.runtime.sources.remove(sourceId) }
+
+  async restartStatus() {
+    const state = await this.runtime.restart.status()
+    let running = 0
+    if (state.supported) { try { running = (await prune.listSessions(this.ctx)).filter((row) => row.running).length } catch {} }
+    return { ...state, running }
+  }
+  async restartDesktop() { return this.runtime.restart.restart() }
 }

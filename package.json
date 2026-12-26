@@ -1,7 +1,7 @@
 {
   "name": "dsh-dialogue-ledger",
-  "version": "2.0.0",
-  "description": "逐语：DSH 内可拖拽的多数据库对话档案柜。完整保存对话过程，按目录暗号分层读取；每对话独立授权，写入先预览后备份，并统一管理会话删除与留存提醒。",
+  "version": "2.1.0",
+  "description": "逐语：DSH 内可拖拽的多数据库对话档案柜。完整保存对话过程，按目录暗号分层读取；并行 AI 整理并由 AI 先筛选值得留存的对话轮次，写入先预览后逐项备份，支持一次确认多条，并统一管理会话删除与留存提醒。",
   "license": "MIT",
   "private": false,
   "type": "module",
@@ -16,7 +16,7 @@
     "./package.json": "./package.json"
   },
   "files": [
-    "index.js", "src", "vendor/dsh-chat-prune-upstream/lib", "vendor/dsh-chat-prune-upstream/LICENSE", "vendor/dsh-chat-prune-upstream/MODIFICATIONS.md", "client.js", "locale/*.json", "cordis.patch.yml", "icon.svg", "README.md", "docs", "LICENSE"
+    "index.js", "src", "scripts/check.mjs", "vendor/dsh-chat-prune-upstream/lib", "vendor/dsh-chat-prune-upstream/LICENSE", "vendor/dsh-chat-prune-upstream/MODIFICATIONS.md", "client.js", "locale/*.json", "cordis.patch.yml", "icon.svg", "README.md", "docs", "LICENSE"
   ],
   "scripts": {
     "test": "node --test test/*.test.mjs",
@@ -30,5 +30,8 @@
       "inject": ["@deepseek-ai/dsh-client-ui-conversation"]
     }
   },
-  "repository": { "type": "git", "url": "https://github.com/JY129279/dsh-dialogue-ledger" }
+  "repository": { "type": "git", "url": "https://github.com/JY129279/dsh-dialogue-ledger" },
+  "homepage": "https://github.com/JY129279/dsh-dialogue-ledger#readme",
+  "bugs": { "url": "https://github.com/JY129279/dsh-dialogue-ledger/issues" },
+  "keywords": ["dsh-plugin", "dsh", "deepseek-harness", "sqlite", "knowledge-base", "local-first"]
 }

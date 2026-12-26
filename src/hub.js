@@ -111,11 +111,26 @@ export class LedgerHub {
     if (!db) throw new LedgerError('DATABASE_NOT_FOUND', '找不到该数据库', 404)
     if (typeof newPath !== 'string' || !isAbsolute(newPath)) throw new LedgerError('ABSOLUTE_PATH_REQUIRED', '新的存放位置必须是绝对路径')
     const dest = resolve(newPath)
-    if (dest === db.db_path) return db
-    this.store(db.id).backupTo(dest)
-    this.#closeStore(db.id)
-    this.catalog.db.prepare('UPDATE databases SET db_path=?, updated_at=?, refreshed_at=? WHERE id=?').run(dest, now(), now(), db.id)
-    this.store(db.id)
+    if (!/\.(sqlite3?|db)$/i.test(dest)) throw new LedgerError('BAD_DATABASE_EXTENSION', '新位置需包含完整文件名，并以 .sqlite3、.sqlite 或 .db 结尾')
+    const previous = resolve(db.db_path)
+    if (process.platform === 'win32' ? dest.toLowerCase() === previous.toLowerCase() : dest === previous) return db
+    if (existsSync(dest)) throw new LedgerError('RELOCATION_TARGET_EXISTS', '目标位置已存在同名文件，拒绝覆盖；当前数据库未改动。', 409)
+    try { this.store(db.id).backupTo(dest) } catch (e) {
+      throw new LedgerError('RELOCATION_FAILED', `无法复制数据库快照：${e.message}；当前数据库未改动。`, 400)
+    }
+    try {
+      this.#closeStore(db.id)
+      this.catalog.db.prepare('UPDATE databases SET db_path=?, updated_at=?, refreshed_at=? WHERE id=?').run(dest, now(), now(), db.id)
+      this.store(db.id)
+    } catch (e) {
+      // Never leave the catalog pointing at a file the host could not reopen.
+      try {
+        this.#closeStore(db.id)
+        this.catalog.db.prepare('UPDATE databases SET db_path=?, updated_at=?, refreshed_at=? WHERE id=?').run(previous, now(), now(), db.id)
+        this.store(db.id)
+      } catch {}
+      throw new LedgerError('RELOCATION_FAILED', `切换到新位置失败，仍保留原位置：${e.message}`, 500)
+    }
     return this.catalog.getDatabase(db.id)
   }
 
@@ -286,13 +301,45 @@ export class LedgerHub {
     if (!db) return null
     try {
       const result = this.store(db.id).ingestEvent(sessionId, header ?? {}, event, 'live-auto')
-      if (result.raw_inserted || result.inserted) this.catalog.markArchived(sessionId, db.id, event.seq, now(), 0)
+      if (result.raw_inserted || result.inserted) {
+        const rounds = this.store(db.id).db.prepare('SELECT COUNT(*) AS n FROM rounds WHERE session_id = ?').get(sessionId).n
+        this.catalog.markArchived(sessionId, db.id, event.seq, now(), rounds)
+      }
       return result
     } catch (e) { console.error(`[dialogue-ledger] 自动归档失败：${e.message}`); return { error: e.message } }
   }
 
   createSaveRequest(sessionId, input) { return this.catalog.createSaveRequest(sessionId, input) }
   listRequests(sessionId, opts = {}) { return this.catalog.listSaveRequests({ sessionId, ...opts }) }
+
+  /**
+   * User-triggered AI curation first puts the selected native conversation's
+   * real user rounds into the chosen content DB. This is the same raw archive
+   * guarantee as manual selection; it does not annotate or write knowledge.
+   */
+  archiveForCuration(sessionId, databaseId, snap) {
+    const db = this.catalog.getDatabase(databaseId)
+    if (!db) throw new LedgerError('DATABASE_NOT_FOUND', '目标数据库不存在', 404)
+    const events = Array.isArray(snap?.events) ? snap.events : []
+    if (!events.length) throw new Error('DSH 没有返回该会话的持久事件')
+    const wanted = new Set(summarizeEvents(events).map((r) => r.turn_no).filter(Number.isSafeInteger))
+    if (!wanted.size) throw new Error('该会话没有真实用户轮次，无法交给 AI 筛选')
+    const store = this.store(db.id); let inserted = 0; let maxSeq = 0; let current = 0
+    for (const e of events) {
+      const d = e?.data ?? {}
+      if (e.type === 'turn/start' && Number.isSafeInteger(d.turn)) current = d.turn
+      const turn = Number.isSafeInteger(d.turn) ? d.turn : current
+      if (!wanted.has(turn)) continue
+      const r = store.ingestEvent(sessionId, snap.header ?? {}, e, 'manual', turn)
+      if (r.inserted || r.raw_inserted) inserted++
+      maxSeq = Math.max(maxSeq, Number.isSafeInteger(e.seq) ? e.seq : 0)
+    }
+    const roundIds = []
+    for (const t of wanted) { const row = store.db.prepare('SELECT id FROM rounds WHERE session_id=? AND turn_no=?').get(sessionId, t); if (row) roundIds.push(row.id) }
+    if (!roundIds.length) throw new Error('该会话没有形成可整理的轮次')
+    this.catalog.markArchived(sessionId, db.id, maxSeq, now(), roundIds.length)
+    return { inserted_events: inserted, total_rounds: roundIds.length, round_ids: roundIds }
+  }
 
   /** Archive exact raw events from user-selected turns. This is the user's authorized save, not an AI graph write. */
   async archiveRequest(sessionId, requestId, readSession) {
@@ -315,11 +362,11 @@ export class LedgerHub {
         const d = e?.data ?? {}
         if (e.type === 'turn/start' && Number.isSafeInteger(d.turn)) current = d.turn
         const t = Number.isSafeInteger(d.turn) ? d.turn : current
-        if (wantedTurns.has(t)) selected.push(e)
+        if (wantedTurns.has(t)) selected.push({ event: e, turn: t })
       }
       if (!selected.length) throw new Error('选中的轮次在会话日志里不存在')
       const store = this.store(db.id); let inserted = 0; let maxSeq = 0
-      for (const e of selected) { const r = store.ingestEvent(sessionId, snap.header ?? {}, e, 'manual'); if (r.inserted || r.raw_inserted) inserted++; maxSeq = Math.max(maxSeq, e.seq ?? 0) }
+      for (const { event: e, turn } of selected) { const r = store.ingestEvent(sessionId, snap.header ?? {}, e, 'manual', turn); if (r.inserted || r.raw_inserted) inserted++; maxSeq = Math.max(maxSeq, e.seq ?? 0) }
       const roundIds = []
       for (const t of wantedTurns) { const row = store.db.prepare('SELECT id FROM rounds WHERE session_id = ? AND turn_no = ?').get(sessionId, t); if (row) roundIds.push(row.id) }
       if (!roundIds.length) throw new Error('选中轮次没有形成可用的对话记录')
@@ -333,8 +380,19 @@ export class LedgerHub {
     }
   }
 
-  proposeOrganize(sessionId, args) {
-    const db = this.catalog.assertAiAccess(sessionId, args.database_code || args.database_code === '' ? args.database_code : args.db_code)
+  proposeOrganize(sessionId, args, { curationRunId = null } = {}) {
+    let db
+    if (curationRunId) {
+      // Curation is a user's explicit one-off reading request. It does not turn
+      // on the conversation's standing AI read switch. The active run pins the
+      // source session and target DB; model output still only creates a preview.
+      const run = this.catalog.getCurationRun(curationRunId)
+      if (!run || run.session_id !== sessionId) throw new LedgerError('CURATION_NOT_FOUND', 'AI 筛选任务不存在或不属于该对话', 404)
+      if (run.status === 'cancelled' || run.status === 'rejected') throw new LedgerError('CURATION_INACTIVE', '该 AI 筛选任务已取消或已拒绝', 409)
+      db = this.catalog.getDatabase(run.database_id)
+      if (!db) throw new LedgerError('DATABASE_NOT_FOUND', '整理任务的目标数据库已不存在', 404)
+      if (args.database_code && args.database_code !== db.code && args.database_code !== db.id) throw new LedgerError('CURATION_TARGET_MISMATCH', '整理结果的目标库与筛选任务不一致', 403)
+    } else db = this.catalog.assertAiAccess(sessionId, args.database_code || args.database_code === '' ? args.database_code : args.db_code)
     const store = this.store(db.id); const row = store.getRound(args.round_id)
     if (!row) throw new LedgerError('ROUND_NOT_FOUND', '该轮次不在目标数据库中', 404)
     const payload = { round_id: row.id, title: args.title ?? row.title, summary: args.summary ?? row.summary, core_conclusion: args.core_conclusion ?? row.core_conclusion, keywords: args.keywords ?? JSON.parse(row.keywords_json || '[]'), entries: [] }
@@ -441,6 +499,67 @@ export class LedgerHub {
     if (op.status !== 'pending') throw new LedgerError('OPERATION_NOT_PENDING', `该操作已是 ${op.status} 状态`, 409)
     if (trustMode === true) this.catalog.setPolicy(op.session_id, { trust_mode: true })
     return this.applyOperation(op.id, { confirmedByUser: true })
+  }
+
+  /**
+   * One user confirmation for several already-previewed operations belonging
+   * to the same conversation. Every operation still gets its own consistent
+   * pre-write snapshot and its own applied/failed result. Operations are applied
+   * in creation order; repeated/concurrent clicks cannot write an operation
+   * twice because a non-pending row is returned as skipped, never re-applied.
+   *
+   * The SQLite driver is synchronous, so this method deliberately does not
+   * pretend to run writes on one database file in parallel. The whole batch is
+   * handled in this one call, which removes per-item confirmations and round
+   * trips while keeping same-database writes safely serialized by SQLite.
+   */
+  confirmOperations(sessionId, ids, { trustMode = false } = {}) {
+    if (typeof sessionId !== 'string' || !sessionId.trim()) throw new LedgerError('MISSING_PARAMETER', '缺少参数：session_id')
+    if (!Array.isArray(ids)) throw new LedgerError('IDS_REQUIRED', '批量确认需要操作 ID 列表 ids')
+    const wanted = [...new Set(ids.map((id) => typeof id === 'string' ? id.trim() : '').filter(Boolean))]
+    if (!wanted.length) throw new LedgerError('IDS_REQUIRED', '请选择至少一个待确认写入')
+    if (wanted.length > 100) throw new LedgerError('TOO_MANY_OPERATIONS', '一次最多确认 100 个写入，请分批处理', 400)
+    // Validate the whole selection before the first side effect: a stale tab or
+    // a foreign session ID must not partially confirm anything.
+    const byId = new Map()
+    for (const id of wanted) {
+      const op = this.catalog.getOperationRaw(id)
+      if (!op) throw new LedgerError('OPERATION_NOT_FOUND', `找不到变更操作：${id}`, 404)
+      if (op.session_id !== sessionId) throw new LedgerError('WRONG_SESSION', '只能确认当前对话中的待写入操作', 403)
+      byId.set(id, op)
+    }
+    const pending = wanted.map((id) => byId.get(id)).filter((op) => op.status === 'pending').sort((a, b) => a.created_at - b.created_at || a.id.localeCompare(b.id))
+    if (trustMode === true && pending.length) this.catalog.setPolicy(sessionId, { trust_mode: true })
+    const outcomes = new Map()
+    for (const op of pending) {
+      try {
+        const result = this.applyOperation(op.id, { confirmedByUser: true })
+        outcomes.set(op.id, {
+          id: op.id, summary: op.summary, status: result.status, applied: result.status === 'applied', skipped: false,
+          error: result.error ?? null, backup_id: result.backup_id ?? null,
+        })
+      } catch (e) {
+        // applyOperation normally converts write failures into a stored failed
+        // operation. Keep going if an unexpected guard fails, leaving that row
+        // untouched so it can still be inspected or retried.
+        outcomes.set(op.id, { id: op.id, summary: op.summary, status: 'error', applied: false, skipped: false, error: String(e?.message ?? e), backup_id: null })
+      }
+    }
+    const results = wanted.map((id) => {
+      if (outcomes.has(id)) return outcomes.get(id)
+      const op = byId.get(id)
+      return {
+        id, summary: op.summary, status: op.status, applied: op.status === 'applied', skipped: true,
+        error: op.error ?? null, backup_id: op.backup_id ?? null,
+      }
+    })
+    const applied = results.filter((r) => !r.skipped && r.applied).length
+    const failed = results.filter((r) => !r.skipped && !r.applied).length
+    return {
+      ok: true, session_id: sessionId, total: results.length, applied, failed,
+      skipped: results.filter((r) => r.skipped).length, results,
+      message: `批量确认完成：新写入 ${applied} 项${results.some((r) => r.skipped) ? `，已处理跳过 ${results.filter((r) => r.skipped).length} 项` : ''}${failed ? `，失败 ${failed} 项（原因已保留）` : ''}。`,
+    }
   }
   rejectOperation(opId) {
     const op = this.catalog.getOperationRaw(opId)

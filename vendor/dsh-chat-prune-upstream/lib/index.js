@@ -1235,5 +1235,53 @@ function apply(ctx, config) {
   }, 'dsh-chat-prune: index injection')
 }
 
-export { apply, deleteSession, manageSession, locateSession, listSessions, dshHome, canDetectRunning, isRunning, readSessionTitle, zstdFrameEnd }
+/**
+ * 逐语内置适配：把上游 apply() 中已经验证过的运行时组件绑定到宿主上下文。
+ * 不注册上游路由/浮层，由逐语自己的受控 API 和界面调用。上游 apply() 仍保留，
+ * 便于与原始 MIT 包逐行比对。
+ */
+function createEmbeddedRuntime(ctx, config = {}) {
+  const cfg = { ...DEFAULTS, ...config }
+  const home = dshHome(ctx)
+  const storage = conversationStorage(ctx)
+  const maintenance = createConversationMaintenance({
+    home, storage, persistence: persistenceService(ctx), registry: workspaceRegistry(ctx),
+    serialize: (operation) => withHomeMutation(ctx, operation), list: () => listSessions(ctx),
+    inspect: (id) => inspectConversation(ctx, id),
+    compressedRows: async () => (await listSessions(ctx)).filter((row) => row.compressed),
+    assertPath: assertManagedPath,
+    checkIdle: (id) => checkSessionUse(ctx, id, { allowRunning: false }),
+    releaseIdle: (id) => releaseIdleAgent(agentsService(ctx), id),
+  })
+  const sources = createSessionSources({ home, listLocal: listSessions })
+  const restart = createRestartController()
+  const lifecycle = []
+  let started = false
+  function start() {
+    if (started) return () => {}
+    started = true
+    const disposers = [maintenance.install()]
+    const track = (target) => trackAgentHandles(agentsService(target))
+    if (typeof ctx.inject === 'function') {
+      ctx.inject(['agents'], (agentCtx) => {
+        const dispose = track(agentCtx)
+        if (typeof agentCtx.effect === 'function') agentCtx.effect(() => dispose, 'dialogue-ledger: vendored agent handles')
+      })
+    } else {
+      disposers.push(track(ctx))
+    }
+    const run = () => maintenance.runAutomatic().catch((error) =>
+      ctx.logger?.warn?.(`逐语自动压缩失败：${error.message}`))
+    const timer = setInterval(run, 60 * 1000)
+    timer.unref?.()
+    disposers.push(() => clearInterval(timer))
+    return () => {
+      for (const dispose of disposers.reverse()) { try { dispose?.() } catch {} }
+      started = false
+    }
+  }
+  return { home, cfg, storage, maintenance, sources, restart, start, lifecycle }
+}
+
+export { apply, deleteSession, manageSession, locateSession, listSessions, dshHome, canDetectRunning, isRunning, readSessionTitle, zstdFrameEnd, createEmbeddedRuntime }
 export default { name, inject, Config, apply }

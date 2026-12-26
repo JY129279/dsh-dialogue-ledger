@@ -96,20 +96,38 @@ function validateItem(raw) {
   return { kind, title, content, contentHash: sha256(oneLine(content)), quote, subject, factKey, confidence, supersedesId }
 }
 
-/** Cheap deterministic index keywords; AI may replace them with better curated ones. */
-export function autoKeywords(text, max = 24) {
-  const clean = String(text ?? '').replace(/\s+/g, ' ').trim()
-  const found = []
-  const add = (word) => { const w = word.trim(); if (w && w.length >= 2 && !found.some((x) => x.toLowerCase() === w.toLowerCase())) found.push(w) }
-  for (const m of clean.matchAll(/[A-Za-z][A-Za-z0-9_.:/-]{1,40}/g)) {
-    if (!/^(the|and|for|with|this|that|from|have|will|are|was|were|you|but|not|into|then|when)$/i.test(m[0])) add(m[0])
+/**
+ * Cheap deterministic fallback keywords for an unorganized card. This is not
+ * the final curation: the model's 3–10 search terms replace these after it runs.
+ * Word segmentation avoids the old raw-bigram soup (and drops paths/file noise).
+ */
+export function autoKeywords(text, max = 12) {
+  const clean = String(text ?? '').replace(/```[\s\S]*?```/g, ' ').replace(/\s+/g, ' ').trim()
+  if (!clean) return []
+  const stopZh = new Set(['我们', '你们', '他们', '这个', '那个', '这些', '那些', '然后', '现在', '因为', '所以', '但是', '如果', '就是', '已经', '没有', '一个', '不是', '还是', '可以', '需要', '使用', '进行', '时候', '什么', '怎么', '以及', '或者', '可能', '应该', '直接', '自己', '一下', '这里', '那里', '完全', '并且', '对于', '关于', '通过', '以及', '其中', '之后', '之前', '的话', '来说', '只有', '不会', '不能', '这种', '那种', '一下', '一下子', '是不是', '有没有'])
+  const stopEn = new Set(['the', 'and', 'for', 'with', 'this', 'that', 'from', 'have', 'will', 'are', 'was', 'were', 'you', 'but', 'not', 'into', 'then', 'when', 'there', 'their', 'they', 'its', 'our', 'your', 'has', 'had', 'can', 'could', 'should', 'would', 'about', 'which', 'what', 'also', 'more', 'only', 'just', 'true', 'false', 'null', 'const', 'return', 'async', 'await', 'function', 'error', 'string', 'number', 'length', 'client', 'work', 'png', 'jpg', 'json', 'text', 'plain', 'type', 'value', 'name'])
+  const first = new Map()
+  let order = 0
+  const consider = (raw) => {
+    const w = raw.trim(); const low = w.toLowerCase()
+    if (w.length < 2 || /^[\d\W_]+$/.test(w)) return
+    if (/^[A-Za-z]/.test(w)) {
+      if (!/^[A-Za-z][A-Za-z0-9_+-]*$/.test(w) || w.length > 32 || (w.length < 3 && w !== 'AI')) return
+      if (stopEn.has(low)) return
+    } else if (/^[\u3400-\u9fff]+$/.test(w)) {
+      if (stopZh.has(w)) return
+    } else return
+    const prev = first.get(low)
+    if (prev) prev.count++
+    else first.set(low, { word: w, count: 1, order: order++ })
   }
-  const cjk = [...clean.matchAll(/[\u3400-\u9fff]{2,}/g)].map((m) => m[0])
-  for (const run of cjk) {
-    if (run.length <= 8) add(run)
-    for (let i = 0; i + 1 < run.length && found.length < max; i++) add(run.slice(i, i + 2))
+  try {
+    const segmenter = new Intl.Segmenter('zh-CN', { granularity: 'word' })
+    for (const part of segmenter.segment(clean)) if (part.isWordLike) consider(part.segment)
+  } catch {
+    for (const m of clean.matchAll(/[\u3400-\u9fff]{2,}|[A-Za-z][A-Za-z0-9_+-]{1,}/g)) consider(m[0])
   }
-  return found.slice(0, max)
+  return [...first.values()].sort((a, b) => b.count - a.count || a.order - b.order).slice(0, Math.max(1, max)).map((x) => x.word)
 }
 
 function roundCard(row) {
@@ -138,6 +156,7 @@ export class LedgerStore {
     this.db.exec('PRAGMA busy_timeout = 5000')
     this.db.exec('PRAGMA synchronous = NORMAL')
     this.#migrate()
+    this.repairTurnAssignments()
   }
 
   #migrate() {
@@ -307,17 +326,21 @@ export class LedgerStore {
    * messages. `rounds` is a derived, indexed view of the raw archive.
    * Never writes to the DSH log.
    */
-  ingestEvent(sessionId, header, event, origin = 'live') {
+  ingestEvent(sessionId, header, event, origin = 'live', turnOverride = null) {
     const now = nowMs()
     const message = messageFromEvent(event)
     if (!event || typeof event !== 'object' || !Number.isSafeInteger(event.seq) || event.seq < 0) return { inserted: false, irrelevant: true }
     this.#ensureSession(sessionId, header ?? {}, now, origin)
     this.db.exec('BEGIN IMMEDIATE')
     try {
-      let turnNo = Number.isSafeInteger(event.data?.turn) ? event.data.turn : null
+      // Manual backfill knows the exact selected turn. Live events normally
+      // carry data.turn; a few bookkeeping events do not, so they inherit the
+      // latest live turn. Backfilling old turns must never lower that cursor.
+      const explicitTurn = Number.isSafeInteger(turnOverride) ? turnOverride : (Number.isSafeInteger(event.data?.turn) ? event.data.turn : null)
+      let turnNo = explicitTurn
       if (turnNo == null) turnNo = this.db.prepare('SELECT last_turn FROM sessions WHERE id = ?').get(sessionId)?.last_turn ?? null
-      if (Number.isSafeInteger(event.data?.turn)) {
-        this.db.prepare('UPDATE sessions SET last_turn = ? WHERE id = ?').run(turnNo, sessionId)
+      if (explicitTurn != null) {
+        this.db.prepare('UPDATE sessions SET last_turn = MAX(COALESCE(last_turn, 0), ?) WHERE id = ?').run(explicitTurn, sessionId)
       }
       const raw = jsonSafe(event)
       const rawResult = this.db.prepare(`
@@ -360,7 +383,7 @@ export class LedgerStore {
   }
 
   /** Rebuild one indexed round from its authoritative raw events. Must run inside a transaction. */
-  #refreshRound(sessionId, turnNo) {
+  #refreshRound(sessionId, turnNo, resetBounds = false) {
     const events = this.db.prepare('SELECT seq, type, event_time, raw_json, bytes FROM raw_events WHERE session_id = ? AND turn_no = ? ORDER BY seq ASC').all(sessionId, turnNo)
     if (!events.length) return null
     const users = []
@@ -431,7 +454,7 @@ export class LedgerStore {
       `).run(id, sessionId, turnNo, first.seq, last.seq, userText, bodyText, reasoningText, jsonSafe(tools), rawBytes, autoTitle, autoSummary, jsonSafe(autoKeywords(`${userText}\n${bodyText}`)), now, now)
     } else {
       this.db.prepare(`
-        UPDATE rounds SET start_seq = MIN(start_seq, ?), end_seq = MAX(end_seq, ?), user_text = ?, body_text = ?, reasoning_text = ?, tools_json = ?, raw_bytes = ?,
+        UPDATE rounds SET start_seq = ${resetBounds ? '?' : 'MIN(start_seq, ?)'}, end_seq = ${resetBounds ? '?' : 'MAX(end_seq, ?)'}, user_text = ?, body_text = ?, reasoning_text = ?, tools_json = ?, raw_bytes = ?,
           title = CASE WHEN annotated_at IS NULL THEN ? ELSE title END,
           summary = CASE WHEN annotated_at IS NULL THEN ? ELSE summary END,
           keywords_json = CASE WHEN annotated_at IS NULL THEN ? ELSE keywords_json END,
@@ -439,6 +462,73 @@ export class LedgerStore {
       `).run(first.seq, last.seq, userText, bodyText, reasoningText, jsonSafe(tools), rawBytes, autoTitle, autoSummary, jsonSafe(autoKeywords(`${userText}\n${bodyText}`)), now, existing.id)
     }
     return id
+  }
+
+  /**
+   * Repair turn attribution for archives written by older builds, then rebuild
+   * only the affected projections. Raw JSON is authoritative: data.turn wins;
+   * bookkeeping events without it inherit the latest preceding turn. This is
+   * idempotent and is a no-op on a healthy archive.
+   */
+  repairTurnAssignments() {
+    const rows = this.db.prepare('SELECT session_id, seq, turn_no, raw_json, bytes FROM raw_events ORDER BY session_id ASC, seq ASC').all()
+    if (!rows.length) return { repaired_events: 0, rebuilt_rounds: 0 }
+    const changed = []
+    const affected = new Map()
+    const spans = new Map()
+    let session = null; let currentTurn = null
+    for (const row of rows) {
+      if (row.session_id !== session) { session = row.session_id; currentTurn = null }
+      let event = null; try { event = JSON.parse(row.raw_json) } catch {}
+      const dataTurn = event?.data?.turn
+      if (Number.isSafeInteger(dataTurn) && dataTurn > 0) currentTurn = dataTurn
+      else if (event?.type === 'turn/start' && Number.isSafeInteger(dataTurn)) currentTurn = dataTurn
+      const computed = Number.isSafeInteger(currentTurn) ? currentTurn : null
+      if (computed != null) {
+        if (!spans.has(row.session_id)) spans.set(row.session_id, new Map())
+        const byTurn = spans.get(row.session_id)
+        const span = byTurn.get(computed)
+        if (span) { span.end = row.seq; span.bytes += row.bytes || 0 }
+        else byTurn.set(computed, { start: row.seq, end: row.seq, bytes: row.bytes || 0 })
+      }
+      if (computed == null || computed === row.turn_no) continue
+      changed.push({ session_id: row.session_id, seq: row.seq, from: row.turn_no, to: computed })
+      if (!affected.has(row.session_id)) affected.set(row.session_id, new Set())
+      if (row.turn_no != null) affected.get(row.session_id).add(row.turn_no)
+      affected.get(row.session_id).add(computed)
+    }
+    // Also rebuild projections whose cached bounds/byte count disagree with the
+    // authoritative raw rows (for example after raw turn numbers were repaired).
+    const projections = this.db.prepare('SELECT session_id, turn_no, start_seq, end_seq, raw_bytes FROM rounds').all()
+    for (const round of projections) {
+      const span = spans.get(round.session_id)?.get(round.turn_no)
+      if (!span) continue
+      if (span.start !== round.start_seq || span.end !== round.end_seq || span.bytes !== round.raw_bytes) {
+        if (!affected.has(round.session_id)) affected.set(round.session_id, new Set())
+        affected.get(round.session_id).add(round.turn_no)
+      }
+    }
+    if (!changed.length && !affected.size) return { repaired_events: 0, rebuilt_rounds: 0 }
+    let rebuilt = 0
+    this.db.exec('BEGIN IMMEDIATE')
+    try {
+      const update = this.db.prepare('UPDATE raw_events SET turn_no = ? WHERE session_id = ? AND seq = ?')
+      for (const fix of changed) update.run(fix.to, fix.session_id, fix.seq)
+      for (const [sid, turns] of affected) {
+        for (const turn of [...turns].sort((a, b) => a - b)) {
+          const remaining = this.db.prepare('SELECT COUNT(*) AS n FROM raw_events WHERE session_id = ? AND turn_no = ?').get(sid, turn).n
+          if (!remaining) {
+            const existing = this.db.prepare('SELECT annotated_at FROM rounds WHERE session_id = ? AND turn_no = ?').get(sid, turn)
+            if (existing && existing.annotated_at == null) this.db.prepare('DELETE FROM rounds WHERE session_id = ? AND turn_no = ?').run(sid, turn)
+            continue
+          }
+          if (this.#refreshRound(sid, turn, true)) rebuilt++
+        }
+        this.db.prepare('UPDATE sessions SET last_turn = (SELECT MAX(turn_no) FROM raw_events WHERE session_id = ?), updated_at = MAX(COALESCE(updated_at, 0), ?) WHERE id = ?').run(sid, Date.now(), sid)
+      }
+      this.db.exec('COMMIT')
+    } catch (error) { try { this.db.exec('ROLLBACK') } catch {}; throw error }
+    return { repaired_events: changed.length, rebuilt_rounds: rebuilt }
   }
 
   /** Return a bounded raw JSONL export; used for migration and verification. */

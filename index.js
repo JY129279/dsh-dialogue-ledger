@@ -9,14 +9,19 @@ import { homedir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { LedgerHub } from './src/hub.js'
-import { createLedgerTools } from './src/tools.js'
+import { createLedgerTools, readHostSession } from './src/tools.js'
 import { registerHttpApi } from './src/server.js'
 import { ConversationManager } from './src/manager.js'
+import { LedgerOrganizer } from './src/organizer.js'
 
 const here = dirname(fileURLToPath(import.meta.url))
 export const name = 'dialogue-ledger'
-export const inject = ['tools']
-export const version = '2.0.0'
+// The embedded conversation-maintenance runtime binds host persistence,
+// workspace registry and session services during construction. Declare them
+// here so Cordis waits for those services before applying the plugin; actively
+// reading an uninjected service throws on the live host.
+export const inject = ['tools', 'connection', 'workspaceRegistry', 'sessions', 'sessionPersistence', 'agents']
+export const version = '2.1.0'
 
 function resolveDbPath(config) {
   let configured = typeof config.dbPath === 'string' ? config.dbPath.trim() : ''
@@ -31,7 +36,14 @@ export function apply(ctx, config = {}) {
   const defaultPath = resolveDbPath(settings)
   const hub = new LedgerHub({ home: dirname(defaultPath), config: { ...settings, dbPath: defaultPath } })
   const manager = new ConversationManager({ ctx, hub })
+  const organizer = new LedgerOrganizer({ ctx, hub, config: settings, readSession: (id) => readHostSession(ctx, id) })
   const disposers = []
+  const cleanup = () => { try { organizer.stop() } catch {} ; try { manager.stop() } catch {} ; for (const dispose of disposers.reverse()) { try { dispose() } catch {} } ; hub.close() }
+  // Register teardown before any observable side effect. If a later registration
+  // throws, Cordis can therefore remove every route and restore persistence.
+  if (typeof ctx.effect === 'function') ctx.effect(() => cleanup, 'dialogue-ledger')
+  else disposers.push(cleanup)
+  if (settings.maintenance !== false) manager.startRuntime()
 
   if (settings.capture !== false) {
     const off = ctx.on('session/event', (session, event) => {
@@ -41,6 +53,7 @@ export function apply(ctx, config = {}) {
         // v2 deliberately does not mirror every conversation. Only a per-session
         // automatic policy (chosen by the user) writes raw events here.
         hub.onLiveEvent(id, session.header ?? {}, event)
+        organizer.noteLiveEvent(id, event)
       } catch (error) {
         console.error(`[dialogue-ledger] 自动归档失败：${String(error?.message ?? error)}`)
       }
@@ -52,10 +65,8 @@ export function apply(ctx, config = {}) {
     const off = ctx.tools.register(definition)
     if (typeof off === 'function') disposers.push(off)
   }
-  const offHttp = registerHttpApi(ctx, hub, manager, version)
+  const offHttp = registerHttpApi(ctx, hub, manager, version, organizer)
   if (typeof offHttp === 'function') disposers.push(offHttp)
+  if (settings.organize !== false) organizer.start()
 
-  const cleanup = () => { for (const dispose of disposers.reverse()) { try { dispose() } catch {} } ; hub.close() }
-  if (typeof ctx.effect === 'function') ctx.effect(() => cleanup, 'dialogue-ledger')
-  else disposers.push(cleanup)
 }

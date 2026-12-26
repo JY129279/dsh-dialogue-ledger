@@ -84,6 +84,39 @@ export class LedgerCatalog {
       CREATE TABLE IF NOT EXISTS session_notes (
         session_id TEXT PRIMARY KEY, note TEXT NOT NULL DEFAULT '', updated_at INTEGER NOT NULL
       );
+      CREATE TABLE IF NOT EXISTS organizer_jobs (
+        id TEXT PRIMARY KEY, session_id TEXT NOT NULL, database_id TEXT NOT NULL REFERENCES databases(id) ON DELETE CASCADE,
+        turn_no INTEGER, round_id TEXT, request_id TEXT,
+        source TEXT NOT NULL CHECK (source IN ('auto','manual_archive','manual_round')),
+        status TEXT NOT NULL DEFAULT 'queued', operation_id TEXT, error TEXT,
+        attempts INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_organizer_jobs_status ON organizer_jobs(status, created_at);
+      CREATE INDEX IF NOT EXISTS idx_organizer_jobs_session ON organizer_jobs(session_id, created_at);
+      -- AI curation: a user hands whole conversations to the local model, which
+      -- first decides which rounds deserve lasting knowledge, then organizes
+      -- only those rounds through the same review-gated operation pipeline.
+      CREATE TABLE IF NOT EXISTS curation_runs (
+        id TEXT PRIMARY KEY, session_id TEXT NOT NULL, session_title TEXT NOT NULL DEFAULT '',
+        database_id TEXT NOT NULL REFERENCES databases(id) ON DELETE CASCADE,
+        goal TEXT NOT NULL DEFAULT '',
+        status TEXT NOT NULL DEFAULT 'queued' CHECK (status IN ('queued','screening','organizing','awaiting_confirmation','applied','completed','partial','rejected','cancelled','failed')),
+        total_rounds INTEGER NOT NULL DEFAULT 0, screened_at INTEGER, error TEXT,
+        created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_curation_runs_status ON curation_runs(status, created_at);
+      CREATE INDEX IF NOT EXISTS idx_curation_runs_session ON curation_runs(session_id, created_at);
+      CREATE TABLE IF NOT EXISTS curation_items (
+        id TEXT PRIMARY KEY, run_id TEXT NOT NULL REFERENCES curation_runs(id) ON DELETE CASCADE,
+        turn_no INTEGER NOT NULL, round_id TEXT,
+        decision TEXT NOT NULL DEFAULT 'pending' CHECK (decision IN ('pending','keep','skip')),
+        reason TEXT NOT NULL DEFAULT '', title TEXT NOT NULL DEFAULT '',
+        status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending','queued','running','awaiting_confirmation','applied','rejected','cancelled','failed','skipped')),
+        operation_id TEXT, error TEXT, attempts INTEGER NOT NULL DEFAULT 0,
+        created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, UNIQUE(run_id, turn_no)
+      );
+      CREATE INDEX IF NOT EXISTS idx_curation_items_run ON curation_items(run_id, turn_no);
+      CREATE INDEX IF NOT EXISTS idx_curation_items_status ON curation_items(status, created_at);
     `)
   }
 
@@ -103,9 +136,10 @@ export class LedgerCatalog {
   listDatabases() {
     return this.db.prepare('SELECT * FROM databases ORDER BY sort_order, name').all().map((r) => ({ ...r, keywords: parse(r.keywords_json, []) }))
   }
-  getDatabase(idOrCode) {
-    return this.db.prepare('SELECT * FROM databases WHERE id = ? OR code = ?').get(String(idOrCode ?? ''), String(idOrCode ?? '')) ?? null
-  }
+    getDatabase(idOrCode) {
+      const row = this.db.prepare('SELECT * FROM databases WHERE id = ? OR code = ?').get(String(idOrCode ?? ''), String(idOrCode ?? ''))
+      return row ? { ...row, keywords: parse(row.keywords_json, []) } : null
+    }
   getFolder(idOrCode) {
     return this.db.prepare('SELECT * FROM folders WHERE id = ? OR code = ?').get(String(idOrCode ?? ''), String(idOrCode ?? '')) ?? null
   }
@@ -342,4 +376,97 @@ export class LedgerCatalog {
   }
   noteText(sessionId) { return this.db.prepare('SELECT note FROM session_notes WHERE session_id=?').get(sessionId)?.note ?? '' }
   setNote(sessionId, note) { this.db.prepare('INSERT INTO session_notes(session_id,note,updated_at) VALUES (?,?,?) ON CONFLICT(session_id) DO UPDATE SET note=excluded.note,updated_at=excluded.updated_at').run(sessionId, clean(note, 2000), now()) }
+
+  // ── Durable background organization queue ────────────────────────────────
+  // Raw archiving remains the user's authorized save. These jobs describe only
+  // optional model-backed card/knowledge organization and its review state.
+  createJob({ id, sessionId, databaseId, turnNo = null, roundId = null, requestId = null, source, status = 'queued', error = null }) {
+    const t = now()
+    this.db.prepare(`INSERT OR IGNORE INTO organizer_jobs(id,session_id,database_id,turn_no,round_id,request_id,source,status,error,created_at,updated_at)
+      VALUES (?,?,?,?,?,?,?,?,?,?,?)`).run(id, sessionId, databaseId, turnNo, roundId, requestId, source, status, error, t, t)
+    return this.getJob(id)
+  }
+  getJob(id) { return this.db.prepare('SELECT * FROM organizer_jobs WHERE id = ?').get(String(id ?? '')) ?? null }
+  listJobs({ sessionId = null, status = null, limit = 100 } = {}) {
+    const where = []; const params = []
+    if (sessionId) { where.push('session_id = ?'); params.push(sessionId) }
+    if (status) { where.push('status = ?'); params.push(status) }
+    const w = where.length ? `WHERE ${where.join(' AND ')}` : ''
+    return this.db.prepare(`SELECT * FROM organizer_jobs ${w} ORDER BY CASE WHEN status = 'running' THEN 0 WHEN status = 'queued' THEN 1 WHEN status = 'awaiting_confirmation' THEN 2 ELSE 3 END, created_at ASC, id ASC LIMIT ?`).all(...params, Math.max(1, Math.min(Number(limit) || 100, 500)))
+  }
+  updateJob(id, patch = {}) {
+    const current = this.getJob(id); if (!current) return null
+    const columns = { turn_no: 'turn_no', round_id: 'round_id', request_id: 'request_id', status: 'status', operation_id: 'operation_id', error: 'error', attempts: 'attempts' }
+    const sets = []; const params = []
+    for (const [key, col] of Object.entries(columns)) if (Object.hasOwn(patch, key)) { sets.push(`${col} = ?`); params.push(patch[key] ?? null) }
+    if (!sets.length) return current
+    sets.push('updated_at = ?'); params.push(now(), id)
+    this.db.prepare(`UPDATE organizer_jobs SET ${sets.join(', ')} WHERE id = ?`).run(...params)
+    return this.getJob(id)
+  }
+  requeueInterruptedJobs() { return this.db.prepare("UPDATE organizer_jobs SET status = 'queued', error = NULL, updated_at = ? WHERE status = 'running'").run(now()).changes }
+
+  // ── AI screening / curated ingestion ──────────────────────────────────────
+  createCurationRun({ sessionId, databaseId, title = '', goal = '' }) {
+    const db = this.getDatabase(databaseId)
+    if (!db) throw new LedgerError('DATABASE_NOT_FOUND', '目标数据库不存在', 404)
+    if (typeof sessionId !== 'string' || !sessionId.trim()) throw new LedgerError('SESSION_REQUIRED', '请选择要交给 AI 筛选的对话')
+    const sid = sessionId.trim()
+    const active = this.db.prepare("SELECT id FROM curation_runs WHERE session_id=? AND database_id=? AND status IN ('queued','screening','organizing','awaiting_confirmation') LIMIT 1").get(sid, db.id)
+    if (active) throw new LedgerError('CURATION_ACTIVE', '该对话已有一项正在筛选、整理或等待确认的任务；请先处理或取消它', 409)
+    const rid = id('cur'); const t = now()
+    this.db.prepare('INSERT INTO curation_runs(id,session_id,session_title,database_id,goal,status,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?)')
+      .run(rid, sid, clean(title, 240), db.id, clean(goal, 1200), 'queued', t, t)
+    return this.getCurationRun(rid)
+  }
+  getCurationRun(id) {
+    const r = this.db.prepare(`SELECT c.*, d.name AS database_name, d.code AS database_code FROM curation_runs c JOIN databases d ON d.id=c.database_id WHERE c.id=?`).get(String(id ?? ''))
+    return r ?? null
+  }
+  listCurationRuns({ sessionId = null, databaseId = null, limit = 50 } = {}) {
+    const where = []; const params = []
+    if (sessionId) { where.push('c.session_id=?'); params.push(sessionId) }
+    if (databaseId) { where.push('c.database_id=?'); params.push(databaseId) }
+    const rows = this.db.prepare(`SELECT c.*, d.name AS database_name, d.code AS database_code FROM curation_runs c JOIN databases d ON d.id=c.database_id ${where.length ? 'WHERE ' + where.join(' AND ') : ''} ORDER BY c.created_at DESC, c.id DESC LIMIT ?`)
+      .all(...params, Math.max(1, Math.min(Number(limit) || 50, 100)))
+    return rows.map((r) => ({ ...r, items: this.listCurationItems(r.id) }))
+  }
+  updateCurationRun(id, patch = {}) {
+    const current = this.getCurationRun(id); if (!current) return null
+    const statuses = ['queued','screening','organizing','awaiting_confirmation','applied','completed','partial','rejected','cancelled','failed']
+    const status = patch.status ?? current.status
+    if (!statuses.includes(status)) throw new LedgerError('BAD_STATUS', '无效的筛选任务状态')
+    const total = patch.total_rounds === undefined ? current.total_rounds : Math.max(0, Number(patch.total_rounds) || 0)
+    const screenedAt = patch.screened_at === undefined ? current.screened_at : patch.screened_at
+    const error = patch.error === undefined ? current.error : (patch.error == null ? null : String(patch.error).slice(0, 2000))
+    const title = patch.session_title === undefined ? current.session_title : clean(patch.session_title, 240)
+    this.db.prepare('UPDATE curation_runs SET session_title=?, status=?, total_rounds=?, screened_at=?, error=?, updated_at=? WHERE id=?').run(title, status, total, screenedAt, error, now(), current.id)
+    return this.getCurationRun(current.id)
+  }
+  listCurationItems(runId) {
+    return this.db.prepare('SELECT * FROM curation_items WHERE run_id=? ORDER BY turn_no ASC').all(String(runId ?? ''))
+  }
+  addCurationItem(runId, { turnNo, roundId = null, decision = 'pending', reason = '', title = '', status = 'pending' }) {
+    const run = this.getCurationRun(runId); if (!run) throw new LedgerError('CURATION_NOT_FOUND', '找不到 AI 筛选任务', 404)
+    const iid = id('ci'); const t = now()
+    this.db.prepare(`INSERT OR IGNORE INTO curation_items(id,run_id,turn_no,round_id,decision,reason,title,status,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?,?)`)
+      .run(iid, run.id, Number(turnNo), roundId, decision, clean(reason, 1000), clean(title, 240), status, t, t)
+    return this.db.prepare('SELECT * FROM curation_items WHERE run_id=? AND turn_no=?').get(run.id, Number(turnNo)) ?? null
+  }
+  updateCurationItem(id, patch = {}) {
+    const current = this.db.prepare('SELECT * FROM curation_items WHERE id=?').get(String(id ?? '')); if (!current) return null
+    const decisions = ['pending','keep','skip']
+    const statuses = ['pending','queued','running','awaiting_confirmation','applied','rejected','cancelled','failed','skipped']
+    const decision = patch.decision ?? current.decision; const status = patch.status ?? current.status
+    if (!decisions.includes(decision) || !statuses.includes(status)) throw new LedgerError('BAD_STATUS', '无效的筛选条目状态')
+    const value = (key, fallback) => patch[key] === undefined ? current[key] : patch[key]
+    this.db.prepare('UPDATE curation_items SET round_id=?, decision=?, reason=?, title=?, status=?, operation_id=?, error=?, attempts=?, updated_at=? WHERE id=?')
+      .run(value('round_id', current.round_id), decision, clean(String(value('reason', current.reason) ?? ''), 1000), clean(String(value('title', current.title) ?? ''), 240), status, value('operation_id', current.operation_id), patch.error === undefined ? current.error : (patch.error == null ? null : String(patch.error).slice(0, 2000)), patch.attempts === undefined ? current.attempts : Number(patch.attempts), now(), current.id)
+    return this.db.prepare('SELECT * FROM curation_items WHERE id=?').get(current.id)
+  }
+  requeueInterruptedCurations() {
+    const t = now()
+    this.db.prepare("UPDATE curation_items SET status='queued', error=NULL, updated_at=? WHERE status='running' AND decision='keep'").run(t)
+    return this.db.prepare("UPDATE curation_runs SET status='queued', error=NULL, updated_at=? WHERE status='screening'").run(t).changes
+  }
 }

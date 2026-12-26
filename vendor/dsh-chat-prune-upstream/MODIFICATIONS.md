@@ -14,9 +14,12 @@
 
 ## 实际修改
 
-1. 仅复用 `lib/index.js` 导出的 `deleteSession`、`manageSession`、`listSessions`
-   及辅助函数；未在本目录加载上游浏览器浮层，不重复注册其 `/dsh-chat-prune`
-   路由或界面。
+1. `src/manager.js` 复用 `lib/index.js` 导出的 `deleteSession`、`manageSession`、
+   `listSessions` 及辅助函数；`createEmbeddedRuntime` 直接绑定上游原有
+   `createConversationMaintenance`、`createConversationStorage`、
+   `createSessionSources`、`createRestartController` 和 `trackAgentHandles`。
+   不加载上游浏览器浮层，不注册 `/dsh-chat-prune` 路由或界面；逐语自己的
+   `/api/dialogue-ledger/maintenance/*` 与「存储压缩、迁移与重启」选项卡调用它们。
 2. `lib/index.js` 原从 `@deepseek-ai/schemastery` 引入 `z` 构造上游独立插件
    Config。作为库被逐语引用时，依赖解析从逐语仓库出发，因此替换成了仅用于
    模块求值、不会参与逐语配置校验的链式占位构造器。逐语自己的工具参数由
@@ -27,10 +30,17 @@
 4. 删除时默认要求上游备份开启（`backup: true`），保留原生会话文件到
    `deleted-sessions`；这与逐语数据库的整库备份是两类不同对象。
 
-## 尚未并入本副本的运行时部分
+## 内置运行时与接管范围
 
-上游压缩/解压、跨来源迁移、会话包导出导入、自动压缩与桌面重启辅助的完整
-`apply()` 服务编排没有复制进本仓库的客户端；其原包仍保留可回滚。逐语的
-统一会话页目前直接调用逐语路由的删除/归档/置顶与留存检查。计划将上游
-`conversation-maintenance` / `desktop-restart` 以同样的受控适配接入，而不会
-把未验证的能力标成已上线。详见根目录 README 的“验证状态”。
+- 保留上游 `apply()` 供比对；逐语由 `createEmbeddedRuntime()` 绑定同一组内部
+  存储、维护、生命周期与重启组件。宿主侧 `maintenance.install()` 提供压缩会话
+  的透明读取/恢复，60 秒自动压缩调度由逐语自身生命周期释放。
+- 手动/自动压缩、解压、`.dsh-chat.gz` 导出/导入、其他来源登记与读取、桌面
+  重启探查/触发均在逐语页面内。原 `dsh-chat-prune` 宿主在桌面 profile 中禁用，
+  原安装保留用于回滚；需要硬刷新或重启桌面清掉旧版本已注入当前渲染进程的浮层。
+- 多来源的远端写操作（删除、归档、压缩转发等）未接入逐语的 A/B 判定。逐语
+  对登记的其他来源只读盘点；不在本机留存检查覆盖内的删除不会被伪装成安全批。
+- 上游按“每工作区保留最近 N 条、早于 M 天”生成修剪建议的独立策略页未并入；
+  逐语的替代规则更保守：批量只清理 `SAFE_ARCHIVED`，其他风险逐条确认。
+- 文件级压缩/解压与会话包导入是对原生会话存储的写操作，不是对逐语 SQLite
+  知识库的 AI 写入；两者使用各自的确认界面、备份与恢复机制。
