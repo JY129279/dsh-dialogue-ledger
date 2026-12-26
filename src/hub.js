@@ -1,10 +1,13 @@
 import { createHash, randomBytes } from 'node:crypto'
-import { copyFileSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync } from 'node:fs'
-import { isAbsolute, join, resolve } from 'node:path'
+import { copyFileSync, existsSync, lstatSync, mkdirSync, readFileSync, renameSync, rmSync, unlinkSync } from 'node:fs'
+import { dirname, isAbsolute, join, relative, resolve } from 'node:path'
 import { LedgerCatalog, LedgerError } from './catalog.js'
 import { LedgerStore, ROUND_LAYERS, ENTRY_KINDS } from './store.js'
 
 const now = () => Date.now()
+export const BACKUP_RETENTION_MS = 24 * 60 * 60 * 1000
+const BACKUP_RETRY_MS = 60 * 1000
+const MAX_TIMER_MS = 2 ** 31 - 1
 const one = (text, max = 240) => String(text ?? '').replace(/\s+/g, ' ').trim().slice(0, max)
 const safeFile = (name) => String(name || 'database').replace(/[^A-Za-z0-9_.-]+/g, '_').replace(/^_+|_+$/g, '').slice(0, 60) || 'database'
 
@@ -43,11 +46,15 @@ export function summarizeEvents(events = []) {
 }
 
 export class LedgerHub {
-  constructor({ home, config = {} }) {
+  constructor({ home, config = {}, backupRetentionMs = BACKUP_RETENTION_MS }) {
+    if (!Number.isFinite(backupRetentionMs) || backupRetentionMs <= 0) throw new TypeError('backupRetentionMs 必须是正数')
     this.home = resolve(home)
     this.config = config
     this.backupsDir = join(this.home, 'backups')
     this.databasesDir = join(this.home, 'databases')
+    this.backupRetentionMs = backupRetentionMs
+    this.backupTimer = null
+    this.closed = false
     mkdirSync(this.home, { recursive: true })
     this.catalog = new LedgerCatalog(join(this.home, 'catalog.sqlite3'))
     this.stores = new Map()
@@ -62,9 +69,18 @@ export class LedgerHub {
     }
     this.store(this.defaultId)
     for (const db of this.catalog.listDatabases()) { try { this.store(db.id) } catch (e) { console.error(`[dialogue-ledger] 无法打开数据库 ${db.code}: ${e.message}`) } }
+    // Backups are recovery points, not permanent archives. Sweep stale files
+    // immediately (including anything that expired while DSH was not running),
+    // then arm a timer for the oldest remaining backup's exact expiry.
+    try { this.purgeExpiredBackups() } catch (e) { console.error(`[dialogue-ledger] 启动清理过期备份失败：${e.message}`); this.#scheduleBackupCleanup(BACKUP_RETRY_MS) }
   }
 
-  close() { for (const id of [...this.stores.keys()]) this.#closeStore(id); this.catalog.close() }
+  close() {
+    this.closed = true
+    if (this.backupTimer) { clearTimeout(this.backupTimer); this.backupTimer = null }
+    for (const id of [...this.stores.keys()]) this.#closeStore(id)
+    this.catalog.close()
+  }
   #closeStore(id) { const s = this.stores.get(id); if (s) { try { s.close() } catch {}; this.stores.delete(id) } }
   store(ref) {
     const db = this.catalog.getDatabase(ref)
@@ -154,7 +170,7 @@ export class LedgerHub {
       return view
     }
     const walk = (folder) => ({ ...folder, databases: folder.databases.map(decorate), children: folder.children.map(walk) })
-    const result = { ok: true, home: this.home, folders: tree.folders.map(walk), unfiled: tree.unfiled.map(decorate), databases: this.catalog.listDatabases().map(decorate), backups: this.catalog.listBackups({ limit: 40 }) }
+    const result = { ok: true, home: this.home, backup_retention_ms: this.backupRetentionMs, folders: tree.folders.map(walk), unfiled: tree.unfiled.map(decorate), databases: this.catalog.listDatabases().map(decorate), backups: this.catalog.listBackups({ limit: 40 }).map((b) => ({ ...b, expires_at: b.created_at + this.backupRetentionMs })) }
     if (sessionId) {
       result.session = { policy: this.catalog.getPolicy(sessionId), archive: this.catalog.archiveState(sessionId), note: this.catalog.noteText(sessionId) }
     }
@@ -474,6 +490,7 @@ export class LedgerHub {
       const written = this.store(db.id).backupTo(path)
       const checksum = createHash('sha256').update(readFileSync(path)).digest('hex')
       backup = this.catalog.addBackup({ id: `bk_${randomBytes(6).toString('hex')}`, database_id: db.id, operation_id: op.id, session_id: op.session_id, reason: `${trusted ? '信任模式自动写入' : '用户确认写入'}：${op.summary}`, path, bytes: written.bytes, checksum })
+      this.#scheduleBackupCleanup()
       const store = this.store(db.id)
       let result
       if (op.kind === 'organize') {
@@ -570,7 +587,7 @@ export class LedgerHub {
 
   /** Restore a verified backup. The current file is retained beside it, never discarded. */
   restoreBackup(backupId) {
-    const b = this.catalog.db.prepare('SELECT * FROM backups WHERE id=?').get(String(backupId ?? ''))
+    const b = this.catalog.getBackup(backupId)
     if (!b) throw new LedgerError('BACKUP_NOT_FOUND', '找不到该备份', 404)
     const db = this.catalog.getDatabase(b.database_id)
     if (!db) throw new LedgerError('DATABASE_NOT_FOUND', '备份对应的数据库已不在目录中', 404)
@@ -584,6 +601,87 @@ export class LedgerHub {
     copyFileSync(b.path, db.db_path)
     this.store(db.id); this.catalog.touchDatabase(db.id)
     return { ok: true, restored_backup: b.id, database: db.code, previous_file: `${db.db_path}.before-restore-${stamp}` }
+  }
+
+  #isManagedBackupPath(path) {
+    if (typeof path !== 'string' || !path.trim()) return false
+    const rel = relative(resolve(this.backupsDir), resolve(path))
+    return rel !== '' && dirname(rel) === '.' && !isAbsolute(rel) && rel !== '..'
+  }
+
+  #deleteBackupFile(backup) {
+    const path = resolve(String(backup.path ?? ''))
+    // The catalog is local state too: never unlink an arbitrary path if its
+    // backup row was tampered with, or if a database was mistakenly registered.
+    if (!this.#isManagedBackupPath(path)) throw new LedgerError('BACKUP_PATH_UNMANAGED', '该备份路径不在逐语的受管备份目录中，拒绝删除', 409)
+    try {
+      const info = lstatSync(path)
+      if (!info.isFile() && !info.isSymbolicLink()) throw new LedgerError('BACKUP_NOT_A_FILE', '备份路径不是普通快照文件，拒绝删除', 409)
+      unlinkSync(path)
+      return true
+    } catch (e) {
+      if (e?.code === 'ENOENT') return false
+      if (e instanceof LedgerError) throw e
+      throw new LedgerError('BACKUP_DELETE_FAILED', `删除备份文件失败：${e.message}`, 500)
+    }
+  }
+
+  /** Permanently remove one recovery point. Current databases and written data are untouched. */
+  deleteBackup(backupId) {
+    const id = typeof backupId === 'string' ? backupId.trim() : ''
+    const backup = this.catalog.getBackup(id)
+    if (!backup) throw new LedgerError('BACKUP_NOT_FOUND', '找不到该备份，可能已被自动或手动删除', 404)
+    const fileDeleted = this.#deleteBackupFile(backup)
+    this.catalog.removeBackup(backup.id)
+    this.#scheduleBackupCleanup()
+    return {
+      ok: true, id: backup.id, database_id: backup.database_id, file_deleted: fileDeleted,
+      message: fileDeleted ? '已手动删除该备份；当前数据库与已写入的数据不受影响。' : '该备份文件已不存在，已清理失效的备份记录。',
+    }
+  }
+
+  /**
+   * Remove every recovery point whose retention window has elapsed. A file
+   * that cannot be removed keeps its catalog row so the failure stays visible
+   * and the sweep can retry; successful removals drop both file and metadata.
+   */
+  purgeExpiredBackups(at = now()) {
+    if (this.closed) return { ok: true, deleted: [], failed: [], checked: 0 }
+    const rows = this.catalog.listExpiredBackups(at - this.backupRetentionMs)
+    const deleted = []; const failed = []
+    for (const backup of rows) {
+      try {
+        const fileDeleted = this.#deleteBackupFile(backup)
+        this.catalog.removeBackup(backup.id)
+        deleted.push({ id: backup.id, database_id: backup.database_id, file_deleted: fileDeleted })
+      } catch (e) {
+        failed.push({ id: backup.id, error: String(e?.message ?? e) })
+      }
+    }
+    this.#scheduleBackupCleanup()
+    return { ok: failed.length === 0, deleted, failed, checked: rows.length }
+  }
+
+  #scheduleBackupCleanup(retryInMs = null) {
+    if (this.backupTimer) { clearTimeout(this.backupTimer); this.backupTimer = null }
+    if (this.closed) return
+    let delay = retryInMs
+    if (delay == null) {
+      const oldest = this.catalog.oldestBackupCreatedAt()
+      if (oldest == null) return
+      const untilExpiry = oldest + this.backupRetentionMs - now()
+      // An overdue row survived the last sweep (for example, a file is locked).
+      // Retry later instead of spinning on a zero-delay timer.
+      delay = untilExpiry > 0 ? untilExpiry : BACKUP_RETRY_MS
+    }
+    this.backupTimer = setTimeout(() => {
+      this.backupTimer = null
+      try { this.purgeExpiredBackups() } catch (e) {
+        console.error(`[dialogue-ledger] 自动清理过期备份失败：${e.message}`)
+        this.#scheduleBackupCleanup(BACKUP_RETRY_MS)
+      }
+    }, Math.max(1, Math.min(Math.trunc(delay) || 1, MAX_TIMER_MS)))
+    this.backupTimer.unref?.()
   }
 }
 

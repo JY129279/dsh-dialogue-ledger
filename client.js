@@ -347,10 +347,32 @@ window.__ModuleLoader__.load({
     }
 
     function BackupPanel() {
-      const [items, setItems] = useState([]); const [msg, setMsg] = useState({ text: '', error: false })
-      const load = async () => { try { const d = await api('/catalog'); setItems(d.backups || []) } catch (e) { setMsg({ text: e.message, error: true }) } }
+      const [items, setItems] = useState([]); const [retentionMs, setRetentionMs] = useState(null); const [busy, setBusy] = useState(''); const [msg, setMsg] = useState({ text: '', error: false })
+      const load = async () => { try { const d = await api('/catalog'); setItems(d.backups || []); if (d.backup_retention_ms) setRetentionMs(d.backup_retention_ms) } catch (e) { setMsg({ text: e.message, error: true }) } }
       useEffect(() => { load() }, [])
-      return h('div', { style: { padding: 16, overflow: 'auto' } }, h('div', { className: 'dlx-row', style: { marginBottom: 10 } }, h('strong', { className: 'dlx-grow' }, '整库写入备份'), h(Btn, { small: true, onClick: load }, '刷新')), h('div', { className: 'dlx-sub' }, '每次确认写入或信任模式自动写入前都会生成一份一致的完整 SQLite 备份，并保存 SHA-256。恢复会先保留当前库文件，再校验并切换。'), msg.text ? h(Message, { text: msg.text, error: msg.error }) : null, !items.length ? h('div', { className: 'dlx-sub', style: { marginTop: 12 } }, '还没有写入备份。') : h('div', { className: 'dlx-list', style: { marginTop: 12 } }, items.map((b) => h('div', { key: b.id, className: 'dlx-card dlx-row', style: { alignItems: 'flex-start' } }, h('div', { className: 'dlx-grow' }, h('div', { className: 'dlx-row' }, h(Chip, null, b.database_id), h(Chip, null, b.id), h('span', { className: 'dlx-cap' }, fmtTime(b.created_at)), h('span', { className: 'dlx-cap' }, fmtBytes(b.bytes))), h('div', null, b.reason), h('div', { className: 'dlx-cap dlx-mono', style: { wordBreak: 'break-all' } }, b.path), h('div', { className: 'dlx-cap dlx-mono' }, b.checksum || '')), h(Btn, { small: true, onClick: async () => { if (!window.confirm(`恢复备份 ${b.id}？当前数据库会另存一份 before-restore 文件，恢复后请刷新目录。`)) return; try { const d = await api('/backups/restore', { method: 'POST', body: { id: b.id } }); setMsg({ text: `已恢复 ${d.database}。原当前文件已保留：${d.previous_file}`, error: false }) } catch (e) { setMsg({ text: e.message, error: true }) } } }, '恢复此备份')))))
+      // Keep an open panel in sync with the host's retention timer.
+      useEffect(() => {
+        if (retentionMs == null || !items.length) return
+        const next = Math.min(...items.map((b) => Number(b.expires_at ?? b.created_at + retentionMs)))
+        const remaining = next - Date.now()
+        const timer = setTimeout(load, remaining > 0 ? Math.min(remaining + 250, 2147483647) : 60000)
+        return () => clearTimeout(timer)
+      }, [items, retentionMs])
+      const restore = async (b) => {
+        if (!window.confirm(`恢复备份 ${b.id}？当前数据库会另存一份 before-restore 文件，恢复后请刷新目录。`)) return
+        setBusy('restore:' + b.id)
+        try { const d = await api('/backups/restore', { method: 'POST', body: { id: b.id } }); setMsg({ text: `已恢复 ${d.database}。原当前文件已保留：${d.previous_file}`, error: false }) }
+        catch (e) { setMsg({ text: e.message, error: true }) }
+        finally { setBusy('') }
+      }
+      const remove = async (b) => {
+        if (!window.confirm(`永久删除备份 ${b.id}？\n\n仅删除这份恢复点，不影响当前数据库或已经写入的内容；删除后不能再用于恢复。`)) return
+        setBusy('delete:' + b.id)
+        try { const d = await api('/backups/delete', { method: 'POST', body: { id: b.id } }); setMsg({ text: d.message || '已删除该备份。', error: false }); await load() }
+        catch (e) { setMsg({ text: e.message, error: true }) }
+        finally { setBusy('') }
+      }
+      return h('div', { style: { padding: 16, overflow: 'auto' } }, h('div', { className: 'dlx-row', style: { marginBottom: 10 } }, h('strong', { className: 'dlx-grow' }, '整库写入备份'), h(Btn, { small: true, disabled: !!busy, onClick: load }, '刷新')), h('div', { className: 'dlx-sub' }, '每次确认写入或信任模式自动写入前都会生成一份一致的完整 SQLite 备份，并保存 SHA-256。备份自创建起保留 24 小时，到期自动删除；也可以随时手动删除单个备份。恢复会先保留当前库文件，再校验并切换。删除只移除恢复点，不影响当前数据库或已经写入的内容。'), msg.text ? h(Message, { text: msg.text, error: msg.error }) : null, !items.length ? h('div', { className: 'dlx-sub', style: { marginTop: 12 } }, '还没有写入备份。') : h('div', { className: 'dlx-list', style: { marginTop: 12 } }, items.map((b) => h('div', { key: b.id, className: 'dlx-card dlx-row', style: { alignItems: 'flex-start' } }, h('div', { className: 'dlx-grow' }, h('div', { className: 'dlx-row' }, h(Chip, null, b.database_id), h(Chip, null, b.id), h('span', { className: 'dlx-cap' }, `创建：${fmtTime(b.created_at)}`), h('span', { className: 'dlx-cap' }, `到期自动删除：${fmtTime(b.expires_at ?? b.created_at + (retentionMs || 86400000))}`), h('span', { className: 'dlx-cap' }, fmtBytes(b.bytes))), h('div', null, b.reason), h('div', { className: 'dlx-cap dlx-mono', style: { wordBreak: 'break-all' } }, b.path), h('div', { className: 'dlx-cap dlx-mono' }, b.checksum || '')), h(Btn, { small: true, disabled: !!busy, onClick: () => restore(b) }, busy === 'restore:' + b.id ? '正在恢复…' : '恢复此备份'), h(Btn, { small: true, kind: 'danger', disabled: !!busy, onClick: () => remove(b) }, busy === 'delete:' + b.id ? '正在删除…' : '删除此备份')))))
     }
 
     function SessionsPanel({ onChanged }) {

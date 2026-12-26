@@ -359,6 +359,18 @@ export class LedgerCatalog {
       .run(entry.id, entry.database_id, entry.operation_id ?? null, entry.session_id ?? null, entry.reason ?? '', entry.path, entry.bytes ?? 0, entry.checksum ?? null, entry.created_at ?? now())
     return this.db.prepare('SELECT * FROM backups WHERE id=?').get(entry.id)
   }
+  getBackup(id) {
+    return this.db.prepare('SELECT * FROM backups WHERE id=?').get(String(id ?? '')) ?? null
+  }
+  removeBackup(id) {
+    return this.db.prepare('DELETE FROM backups WHERE id=?').run(String(id ?? '')).changes > 0
+  }
+  listExpiredBackups(createdAtOrBefore) {
+    return this.db.prepare('SELECT * FROM backups WHERE created_at <= ? ORDER BY created_at ASC, id ASC').all(createdAtOrBefore)
+  }
+  oldestBackupCreatedAt() {
+    return this.db.prepare('SELECT MIN(created_at) AS oldest FROM backups').get()?.oldest ?? null
+  }
 
   markArchived(sessionId, databaseId, seq, at = now(), rounds = 1) {
     this.db.prepare(`INSERT INTO archive_progress(session_id,database_id,last_saved_seq,last_saved_at,rounds) VALUES (?,?,?,?,?)

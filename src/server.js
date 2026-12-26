@@ -35,7 +35,7 @@ function layersFrom(v, fallback = ['summary', 'core', 'body']) {
 }
 
 /** Authenticated same-origin DSH Host API for the browser half and its HTTP tests. */
-export function registerHttpApi(ctx, hub, manager, version = '2.1.0', organizer = null) {
+export function registerHttpApi(ctx, hub, manager, version = '2.2.0', organizer = null) {
   const connection = ctx.get?.('connection') ?? ctx.connection
   if (!connection?.fetch || typeof connection.fetch.register !== 'function') {
     console.warn('[dialogue-ledger] Host fetch API unavailable; UI routes were not registered')
@@ -167,6 +167,7 @@ export function registerHttpApi(ctx, hub, manager, version = '2.1.0', organizer 
         const q = query(req); return json(hub.userReadRound(need(q.get('database_id'), 'database_id'), need(q.get('round_id'), 'round_id'), layersFrom(q.get('layers'))))
       })
       route('/backups/restore', ['POST'], async (req) => { const b = await body(req); return json(hub.restoreBackup(need(b.id, 'id'))) })
+      route('/backups/delete', ['POST'], async (req) => { const b = await body(req); return json(hub.deleteBackup(need(b.id, 'id'))) })
       route('/sessions', ['GET'], async (req) => json({ ok: true, sessions: await manager.list({ includeArchived: query(req).get('include_archived') !== '0' }) }))
       route('/risk', ['GET'], async (req) => json({ ok: true, risk: await manager.riskFor(need(query(req).get('session_id'), 'session_id')) }))
       route('/sessions/manage', ['POST'], async (req) => { const b = await body(req); return json(await manager.manage(need(b.session_id, 'session_id'), need(b.action, 'action'))) })

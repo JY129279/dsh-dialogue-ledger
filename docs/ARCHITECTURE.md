@@ -5,7 +5,7 @@
 1. **DSH 宿主半** `index.js`：仅注册 9 个 AI 工具、`session/event` 监听与同源 HTTP fetch 路由；不再无条件镜像所有会话。监听器先同步归档原文，再把 `turn/end` 通知交给后台整理器。
 2. **控制面** `src/catalog.js`：`catalog.sqlite3`。虚拟目录是纯数据关系；数据库路径独立；会话策略与可访问范围默认拒绝。
 3. **内容库** `src/store.js`：每个数据库独立 SQLite。`raw_events` 是原文权威，`rounds` 是可重建的索引投影，`round_entries` 是整理结果。旧 v1 表保留兼容。
-4. **编排** `src/hub.js`：调用文档、目录暗号、逐层读取、手动保存请求、入档进度、变更预览、信任备份、操作应用、恢复。
+4. **编排** `src/hub.js`：调用文档、目录暗号、逐层读取、手动保存请求、入档进度、变更预览、信任备份、操作应用、恢复，以及写入备份的 24 小时保留期、自动清理和手动删除。
 5. **后台整理** `src/organizer.js`：有界并行调度器。消费 `organizer_jobs`（自动/手动逐轮整理）、`curation_runs`（整段对话筛选）和 `curation_items`（筛选选中的逐轮整理）三种持久任务。实时原文落库后，在完整回合结束时用有界输入调用当前会话模型，校验结构化 JSON，再走同一个 `proposeOrganize` 写入闸门。手动标记的请求也由后台先归档原文，再为所选每轮排整理任务，不依赖当前对话下一次调用工具。
 6. **AI 外观** `src/tools.js`：9 个工具只接受当前 agent 的 sessionId，所有范围判定在 hub/catalog，不信任模型传入的其他会话。
 7. **浏览器半** `client.js`：原生 `window.__ModuleLoader__.load`、React 来自宿主；注册 conversation.view、sidebar.footer.action、sidebar.workspaces.session.row.action。不使用 iframe、不读取别的插件 DOM。界面把协议枚举译成中文，内部字段名只作为悬停提示。
@@ -20,6 +20,7 @@
 - 非信任：工具只返回 `requires_confirmation`。必须用户通过同源 UI `/operations/confirm`（单条）或 `/operations/confirm-batch`（多条一次确认）确认。批量接口先整批校验会话归属、ID 存在与数量上限，再开始任何写入；对已处理项只跳过，不重复执行。
 - 信任：只属于 `session_policies.trust_mode` 当前会话，AI 无工具修改它；用户只能在弹窗确认时或设置中显式开，随时可关。
 - 应用任何操作前均生成整库备份并校验成功，再执行；如果写入抛错标 failed，不吞掉备份或错误。批量确认逐项走同一个 `applyOperation` 闸门，因此每条各有完整快照、校验和与独立结果；一条失败只标记该条，其余条目继续。SQLite 写入事务仍由 `node:sqlite` 同步执行并按创建顺序提交，不把同库写入伪装成多线程并发；真正的并行用于独立模型调用，一次 HTTP 请求与一次确认即可完成整批。
+- 写入备份是临时恢复点：`BACKUP_RETENTION_MS = 24h`，以 `backups.created_at` 计算到期，`created_at + 24h <= 当前时间` 即可清理。宿主启动先扫一次以覆盖停机期间到期的快照，并在每次新增、删除或清理后按最早到期时间重排 `unref` 定时器。自动清理和 `POST /api/dialogue-ledger/backups/delete` 共用同一删除闸门：只允许 `backups/` 的直接子文件，拒绝目录、越界路径或失控的目录元数据；先卸载快照文件，成功或文件本已不存在时才移除 `backups` 记录。删除失败保留记录并退避重试。操作历史里的 `backup_id` 是审计引用，不保证已过期的恢复点仍可恢复。手动或自动删除只影响选择/到期的写入备份，不删除正在使用的数据库、已写入内容或 `.before-restore-*` 留存副本。
 - 删除知识为软归档；删除会话只能走 manager 风险检查，未确认不调用文件系统删除。
 - 后台整理不是新的写权限：它只调用 `proposeOrganize`。非信任时停在 `awaiting_confirmation`；信任时 `applyOperation` 先做 `VACUUM INTO` 整库快照并记 SHA-256，再写索引卡/知识条目。原文归档与 AI 知识写入是两条授权路径。
 - 自动模型整理只在 `mode=automatic`、`ai_enabled=true`、目标库存在且该轮从生效位置之后开始时排队；输入固定上限，不把整轮巨型工具输出直接灌给模型。原始 `raw_events` 永不裁剪。
