@@ -1,0 +1,471 @@
+import { createHash, randomBytes } from 'node:crypto'
+import { copyFileSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync } from 'node:fs'
+import { isAbsolute, join, resolve } from 'node:path'
+import { LedgerCatalog, LedgerError } from './catalog.js'
+import { LedgerStore, ROUND_LAYERS, ENTRY_KINDS } from './store.js'
+
+const now = () => Date.now()
+const one = (text, max = 240) => String(text ?? '').replace(/\s+/g, ' ').trim().slice(0, max)
+const safeFile = (name) => String(name || 'database').replace(/[^A-Za-z0-9_.-]+/g, '_').replace(/^_+|_+$/g, '').slice(0, 60) || 'database'
+
+/** Build lightweight selectable cards from durable DSH events without touching the source log. */
+export function summarizeEvents(events = []) {
+  const rounds = new Map()
+  let current = 0
+  for (const event of events) {
+    if (!event || typeof event !== 'object') continue
+    const data = event.data ?? {}
+    if (event.type === 'turn/start' && Number.isSafeInteger(data.turn)) current = data.turn
+    const turn = Number.isSafeInteger(data.turn) ? data.turn : current
+    if (!Number.isSafeInteger(turn) || turn <= 0) continue
+    if (!rounds.has(turn)) rounds.set(turn, { turn_no: turn, start_seq: event.seq, end_seq: event.seq, user: [], answers: [], reasoningChars: 0, tools: [], lastTime: null, userSource: null })
+    const r = rounds.get(turn)
+    r.start_seq = Math.min(r.start_seq, event.seq); r.end_seq = Math.max(r.end_seq, event.seq)
+    if (Number.isFinite(event.time)) r.lastTime = Math.max(r.lastTime ?? 0, event.time)
+    if (event.type === 'user/message') {
+      const text = (Array.isArray(data.content) ? data.content : []).filter((b) => b?.type === 'text').map((b) => b.text).join('\n').trim()
+      if (text && data.source?.kind === 'user') { r.user.push(text); r.userSource = data.source?.kind }
+      else if (text && data.source?.kind === 'compact-checkpoint') r.compacted = true
+    } else if (event.type === 'assistant/message') {
+      for (const b of Array.isArray(data.message?.content) ? data.message.content : []) {
+        if (b?.type === 'text' && b.text?.trim()) r.answers.push(b.text.trim())
+        else if (b?.type === 'reasoning') r.reasoningChars += (b.text?.length ?? 0)
+        else if (b?.type === 'tool-call') r.tools.push(b.name ?? 'unknown')
+      }
+    } else if (event.type === 'tool/call') r.tools.push(data.name ?? 'unknown')
+  }
+  return [...rounds.values()].filter((r) => r.userSource === 'user' && r.user.length).map((r) => ({
+    turn_no: r.turn_no, start_seq: r.start_seq, end_seq: r.end_seq, title: one(r.user[0], 72),
+    preview: one(r.answers.at(-1) ?? r.user[0], 180), user_chars: r.user.join('\n').length,
+    assistant_chars: r.answers.join('\n').length, reasoning_chars: r.reasoningChars,
+    tools: r.tools, tool_count: r.tools.length, last_time: r.lastTime, compacted: r.compacted === true,
+  }))
+}
+
+export class LedgerHub {
+  constructor({ home, config = {} }) {
+    this.home = resolve(home)
+    this.config = config
+    this.backupsDir = join(this.home, 'backups')
+    this.databasesDir = join(this.home, 'databases')
+    mkdirSync(this.home, { recursive: true })
+    this.catalog = new LedgerCatalog(join(this.home, 'catalog.sqlite3'))
+    this.stores = new Map()
+    this.defaultId = 'db_default'
+    const defaultPath = resolve(config.dbPath || join(this.home, 'ledger.sqlite3'))
+    const existingDefault = this.catalog.getDatabase(this.defaultId)
+    if (!existingDefault) {
+      this.catalog.registerDatabase({ id: this.defaultId, code: 'DB-DEFAULT', name: '默认台账', description: '逐语默认的长期对话与知识数据库。', path: defaultPath, folderId: null, keywords: ['默认', '对话', '知识'] })
+    } else if (existingDefault.db_path !== defaultPath && config.dbPath) {
+      this.catalog.db.prepare('UPDATE databases SET db_path=? WHERE id=?').run(defaultPath, this.defaultId)
+      this.#closeStore(this.defaultId)
+    }
+    this.store(this.defaultId)
+    for (const db of this.catalog.listDatabases()) { try { this.store(db.id) } catch (e) { console.error(`[dialogue-ledger] 无法打开数据库 ${db.code}: ${e.message}`) } }
+  }
+
+  close() { for (const id of [...this.stores.keys()]) this.#closeStore(id); this.catalog.close() }
+  #closeStore(id) { const s = this.stores.get(id); if (s) { try { s.close() } catch {}; this.stores.delete(id) } }
+  store(ref) {
+    const db = this.catalog.getDatabase(ref)
+    if (!db) throw new LedgerError('DATABASE_NOT_FOUND', '找不到该数据库', 404)
+    let store = this.stores.get(db.id)
+    if (!store || store.closed) { store = new LedgerStore(db.db_path); this.stores.set(db.id, store) }
+    return store
+  }
+  refresh(ref = null) {
+    const targets = ref ? [this.catalog.getDatabase(ref)] : this.catalog.listDatabases()
+    if (ref && !targets[0]) throw new LedgerError('DATABASE_NOT_FOUND', '找不到该数据库', 404)
+    for (const db of targets) {
+      if (!db) continue
+      this.#closeStore(db.id)
+      try { this.store(db.id); this.catalog.touchDatabase(db.id) } catch (e) { if (ref) throw e; console.error(`[dialogue-ledger] 刷新 ${db.code} 失败: ${e.message}`) }
+    }
+    return this.catalogSnapshot(null)
+  }
+
+  createDatabase({ name, description = '', path = null, folderId = null, keywords = [] }) {
+    name = one(name)
+    if (!name) throw new LedgerError('NAME_REQUIRED', '数据库名称不能为空')
+    const rawId = `db_${randomBytes(5).toString('hex')}`
+    let target
+    if (typeof path === 'string' && path.trim()) {
+      target = path.trim().startsWith('~') ? join(process.env.USERPROFILE || process.env.HOME || this.home, path.trim().slice(1)) : path.trim()
+      if (!isAbsolute(target)) throw new LedgerError('ABSOLUTE_PATH_REQUIRED', '自定义存放位置必须是绝对路径')
+      target = resolve(target)
+      if (!/\.(sqlite3?|db)$/i.test(target)) throw new LedgerError('BAD_DATABASE_EXTENSION', '数据库文件请使用 .sqlite3 扩展名')
+    } else target = join(this.databasesDir, `${safeFile(name)}-${rawId.slice(3)}.sqlite3`)
+    const db = this.catalog.registerDatabase({ id: rawId, name, description, path: target, folderId, keywords })
+    try {
+      this.#closeStore(db.id); this.store(db.id); this.catalog.touchDatabase(db.id)
+      return this.catalogSnapshot(null).databases.find((d) => d.id === db.id)
+    } catch (e) {
+      this.catalog.removeDatabase(db.id)
+      throw new LedgerError('DATABASE_OPEN_FAILED', `无法打开或初始化数据库：${e.message}`, 400)
+    }
+  }
+
+  /** Copy a consistent snapshot to a new path, then point the catalog at it. Old file is left untouched. */
+  relocateDatabase(ref, newPath) {
+    const db = this.catalog.getDatabase(ref)
+    if (!db) throw new LedgerError('DATABASE_NOT_FOUND', '找不到该数据库', 404)
+    if (typeof newPath !== 'string' || !isAbsolute(newPath)) throw new LedgerError('ABSOLUTE_PATH_REQUIRED', '新的存放位置必须是绝对路径')
+    const dest = resolve(newPath)
+    if (dest === db.db_path) return db
+    this.store(db.id).backupTo(dest)
+    this.#closeStore(db.id)
+    this.catalog.db.prepare('UPDATE databases SET db_path=?, updated_at=?, refreshed_at=? WHERE id=?').run(dest, now(), now(), db.id)
+    this.store(db.id)
+    return this.catalog.getDatabase(db.id)
+  }
+
+  databaseView(db) {
+    let stats = null; let error = null
+    try {
+      const s = this.store(db.id); const raw = s.getStats(null)
+      stats = { messages: raw.messages.total, entries: raw.entries.active, sessions: raw.sessions }
+      const rounds = s.db.prepare('SELECT COUNT(*) AS n FROM rounds').get().n
+      stats.rounds = rounds
+    } catch (e) { error = e.message }
+    let bytes = 0; try { bytes = readFileSync(db.db_path).length } catch {}
+    return { ...db, stats, bytes, error }
+  }
+
+  catalogSnapshot(sessionId = null) {
+    const tree = this.catalog.tree()
+    const decorate = (db) => {
+      const view = this.databaseView(db)
+      if (sessionId) view.archive = this.catalog.archiveStateFor?.(sessionId, db.id) ?? null
+      return view
+    }
+    const walk = (folder) => ({ ...folder, databases: folder.databases.map(decorate), children: folder.children.map(walk) })
+    const result = { ok: true, home: this.home, folders: tree.folders.map(walk), unfiled: tree.unfiled.map(decorate), databases: this.catalog.listDatabases().map(decorate), backups: this.catalog.listBackups({ limit: 40 }) }
+    if (sessionId) {
+      result.session = { policy: this.catalog.getPolicy(sessionId), archive: this.catalog.archiveState(sessionId), note: this.catalog.noteText(sessionId) }
+    }
+    return result
+  }
+
+  /** Generated invocation document. It contains navigation codes and cards, never secret file paths. */
+  guide(sessionId) {
+    const allowed = this.catalog.allowedDatabases(sessionId)
+    const policy = this.catalog.getPolicy(sessionId)
+    if (!policy.ai_enabled) return { ok: true, ai_enabled: false, text: '当前对话未开启数据库访问。仅在用户通过界面打开此对话的数据库开关并选择范围后，才可调用逐语数据库工具。', codes: [] }
+    const byId = new Map(allowed.map((db) => [db.id, db]))
+    const keep = new Set()
+    for (const db of allowed) { if (db.folder_id) { let f = this.catalog.getFolder(db.folder_id); while (f) { if (keep.has(f.id)) break; keep.add(f.id); f = f.parent_id ? this.catalog.getFolder(f.parent_id) : null } } }
+    const folders = this.catalog.listFolders().filter((f) => keep.has(f.id))
+    const describeFolder = (f) => {
+      const children = folders.filter((x) => x.parent_id === f.id)
+      const dbs = allowed.filter((d) => d.folder_id === f.id)
+      return { code: f.code, name: f.name, description: f.description, keywords: f.keywords, child_folders: children.map((c) => ({ code: c.code, name: c.name })), databases: dbs.map((d) => ({ code: d.code, name: d.name, description: d.description, keywords: d.keywords })) }
+    }
+    const roots = folders.filter((f) => !f.parent_id || !keep.has(f.parent_id)).map(describeFolder)
+    const unfiled = allowed.filter((d) => !d.folder_id || !keep.has(d.folder_id)).map((d) => ({ code: d.code, name: d.name, description: d.description, keywords: d.keywords }))
+    return {
+      ok: true, ai_enabled: true, mode: policy.mode, trust_mode: policy.trust_mode,
+      usage: [
+        '先读本调用文档，不要猜数据库文件位置。暗号（code）由插件解析。',
+        '按需调用 ledger_browse(code)：不带 code 读总目录；目录暗号返回下级目录和数据库；数据库暗号返回该库的轻量轮次卡片。',
+        '目录找不到时再用 ledger_search(query, code?) 关键词兜底。',
+        '先读卡片摘要；需要时用 ledger_read(round_id, layers) 自选 summary / core / body / reasoning / tools_summary / tools / raw，只取必要层以节省 token。',
+        '默认只读。整理或修改须调用 ledger_organize / ledger_write 生成变更预览；非信任模式等待用户在弹窗确认；信任模式也强制先备份。',
+        '用户手动选取的保存请求用 ledger_requests 查看，再 ledger_archive_request 原样归档；归档后逐轮整理并标注关键词。',
+      ],
+      roots, unfiled_databases: unfiled, allowed_database_codes: allowed.map((d) => d.code),
+    }
+  }
+
+  browse(sessionId, { code = null, limit = 30, offset = 0 } = {}) {
+    if (!code) return this.guide(sessionId)
+    const allowed = this.catalog.allowedDatabases(sessionId)
+    const db = allowed.find((d) => d.code === code || d.id === code)
+    if (db) {
+      const cards = this.store(db.id).listRounds({ limit, offset })
+      return { ok: true, kind: 'database', code: db.code, name: db.name, description: db.description, keywords: db.keywords, total: this.store(db.id).db.prepare('SELECT COUNT(*) AS n FROM rounds').get().n, count: cards.length, offset: Number(offset) || 0, has_more: (Number(offset) || 0) + cards.length < this.store(db.id).db.prepare('SELECT COUNT(*) AS n FROM rounds').get().n, rounds: cards }
+    }
+    const folder = this.catalog.getFolder(code)
+    // A folder is visible only if it is on the path to at least one allowed database.
+    const reachable = new Set()
+    for (const d of allowed) { let f = d.folder_id ? this.catalog.getFolder(d.folder_id) : null; while (f) { if (reachable.has(f.id)) break; reachable.add(f.id); f = f.parent_id ? this.catalog.getFolder(f.parent_id) : null } }
+    if (!folder || !reachable.has(folder.id)) throw new LedgerError('ACCESS_OR_CODE_DENIED', '该暗号不存在，或当前对话没有访问它的权限', code ? 403 : 400)
+    const children = this.catalog.listFolders().filter((f) => f.parent_id === folder.id && reachable.has(f.id)).map((f) => ({ code: f.code, name: f.name, description: f.description, keywords: f.keywords }))
+    const dbs = allowed.filter((d) => d.folder_id === folder.id).map((d) => ({ code: d.code, name: d.name, description: d.description, keywords: d.keywords }))
+    return { ok: true, kind: 'folder', code: folder.code, name: folder.name, description: folder.description, keywords: folder.keywords, child_folders: children, databases: dbs, next: '用子目录或数据库暗号继续 ledger_browse；没有合适的再用 ledger_search。' }
+  }
+
+  #locateRound(sessionId, roundId) {
+    for (const db of this.catalog.allowedDatabases(sessionId)) {
+      const store = this.store(db.id); const row = store.getRound(roundId)
+      if (row) return { db, store, row }
+    }
+    return null
+  }
+
+  readRound(sessionId, roundId, layers = ['summary']) {
+    const found = this.#locateRound(sessionId, roundId)
+    if (!found) throw new LedgerError('ROUND_NOT_FOUND_OR_DENIED', '找不到该轮次，或当前对话没有访问其数据库的权限', 404)
+    const data = found.store.readRound(roundId, layers)
+    return { ok: true, database: { code: found.db.code, name: found.db.name }, ...data, entries: found.store.listRoundEntries(roundId) }
+  }
+
+  /** Human UI browsing is not governed by the per-conversation AI switch. */
+  userReadRound(databaseRef, roundId, layers = ['summary', 'core', 'body']) {
+    const db = this.catalog.getDatabase(databaseRef)
+    if (!db) throw new LedgerError('DATABASE_NOT_FOUND', '数据库不存在', 404)
+    const store = this.store(db.id); const row = store.getRound(roundId)
+    if (!row) throw new LedgerError('ROUND_NOT_FOUND', '该轮次不存在', 404)
+    return { ok: true, database: { id: db.id, code: db.code, name: db.name }, ...store.readRound(roundId, layers), entries: store.listRoundEntries(roundId) }
+  }
+
+  userSearch({ query = '', databaseId = null, folderId = null, channel = 'all', limit = 40, offset = 0 } = {}) {
+    const terms = String(query ?? '').trim().split(/\s+/).filter(Boolean).slice(0, 12)
+    let dbs = this.catalog.listDatabases()
+    if (databaseId) { const db = this.catalog.getDatabase(databaseId); if (!db) throw new LedgerError('DATABASE_NOT_FOUND', '数据库不存在', 404); dbs = [db] }
+    else if (folderId) {
+      const scope = new Set([folderId]); let grew = true; const all = this.catalog.listFolders()
+      while (grew) { grew = false; for (const f of all) if (f.parent_id && scope.has(f.parent_id) && !scope.has(f.id)) { scope.add(f.id); grew = true } }
+      dbs = dbs.filter((d) => scope.has(d.folder_id))
+    }
+    let hits = []
+    for (const db of dbs) {
+      const store = this.store(db.id)
+      if (channel === 'knowledge') {
+        for (const e of store.listAllRoundEntries(500)) {
+          const hay = `${e.title}\n${e.content}\n${e.kind}`.toLowerCase()
+          if (terms.every((t) => hay.includes(t.toLowerCase()))) hits.push({ channel: 'knowledge', id: e.id, round_id: e.round_id, database_id: db.id, database_code: db.code, database_name: db.name, title: e.title, summary: e.content, kind: e.kind, session_id: e.session_id, turn_no: e.turn_no, updated_at: e.updated_at })
+        }
+      } else {
+        const found = store.searchRoundCards({ terms: channel === 'messages' ? [] : terms, limit: 1000 })
+        for (const r of found.rounds) {
+          if (channel === 'messages' && terms.length) {
+            const full = store.getRound(r.id) ?? {}
+            const hay = `${r.session_id}\n${r.title}\n${full.user_text ?? ''}\n${full.body_text ?? ''}\n${r.summary}`.toLowerCase()
+            if (!terms.every((t) => hay.includes(t.toLowerCase()))) continue
+          }
+          hits.push({ channel: 'round', id: r.id, database_id: db.id, database_code: db.code, database_name: db.name, title: r.title, summary: r.summary, keywords: r.keywords, session_id: r.session_id, turn_no: r.turn_no, annotated: r.annotated, chars: r.chars, contains: r.contains, updated_at: r.updated_at })
+        }
+      }
+    }
+    hits.sort((a, b) => (b.updated_at ?? 0) - (a.updated_at ?? 0))
+    const lim = Math.max(1, Math.min(Number(limit) || 40, 100)); const off = Math.max(0, Number(offset) || 0)
+    return { ok: true, query: terms, total: hits.length, offset: off, count: hits.slice(off, off + lim).length, hits: hits.slice(off, off + lim) }
+  }
+
+  search(sessionId, { query = '', code = null, limit = 20, offset = 0 } = {}) {
+    const terms = String(query ?? '').trim().split(/\s+/).filter(Boolean).slice(0, 12)
+    let allowed = this.catalog.allowedDatabases(sessionId)
+    if (code) {
+      const db = allowed.find((d) => d.code === code || d.id === code)
+      if (db) allowed = [db]
+      else {
+        const folder = this.catalog.getFolder(code)
+        if (!folder) throw new LedgerError('CODE_DENIED', '该暗号不存在或无权访问', 403)
+        const allowedIds = new Set(allowed.map((d) => d.id))
+        const scope = new Set([folder.id]); let grew = true; const all = this.catalog.listFolders()
+        while (grew) { grew = false; for (const f of all) if (f.parent_id && scope.has(f.parent_id) && !scope.has(f.id)) { scope.add(f.id); grew = true } }
+        allowed = allowed.filter((d) => allowedIds.has(d.id) && scope.has(d.folder_id))
+      }
+    }
+    const hits = []
+    for (const db of allowed) {
+      const result = this.store(db.id).searchRoundCards({ terms, limit: Math.min(Number(limit) || 20, 100), offset: Number(offset) || 0 })
+      for (const r of result.rounds) hits.push({ ...r, database_code: db.code, database_name: db.name })
+    }
+    hits.sort((a, b) => (b.updated_at ?? 0) - (a.updated_at ?? 0))
+    return { ok: true, query: terms, scope: code || 'all_allowed', searched_databases: allowed.map((d) => d.code), count: hits.length, rounds: hits.slice(0, Math.max(1, Math.min(Number(limit) || 20, 100))), note: '这是关键词兜底结果。先用 ledger_read 读卡片/所需层，再决定是否展开原文。' }
+  }
+
+  /** Live automatic archive writes only when the per-conversation policy says automatic. */
+  onLiveEvent(sessionId, header, event) {
+    const policy = this.catalog.getPolicy(sessionId)
+    if (!policy.ai_enabled && policy.mode !== 'automatic') return null // archive mode is independent from AI read switch
+    if (policy.mode !== 'automatic' || !policy.archive_target) return null
+    if (!Number.isSafeInteger(event?.seq) || event.seq < policy.effective_from_seq) return null
+    const db = this.catalog.getDatabase(policy.archive_target)
+    if (!db) return null
+    try {
+      const result = this.store(db.id).ingestEvent(sessionId, header ?? {}, event, 'live-auto')
+      if (result.raw_inserted || result.inserted) this.catalog.markArchived(sessionId, db.id, event.seq, now(), 0)
+      return result
+    } catch (e) { console.error(`[dialogue-ledger] 自动归档失败：${e.message}`); return { error: e.message } }
+  }
+
+  createSaveRequest(sessionId, input) { return this.catalog.createSaveRequest(sessionId, input) }
+  listRequests(sessionId, opts = {}) { return this.catalog.listSaveRequests({ sessionId, ...opts }) }
+
+  /** Archive exact raw events from user-selected turns. This is the user's authorized save, not an AI graph write. */
+  async archiveRequest(sessionId, requestId, readSession) {
+    const request = this.catalog.getSaveRequest(requestId)
+    if (!request) throw new LedgerError('REQUEST_NOT_FOUND', '找不到保存请求', 404)
+    if (request.session_id !== sessionId) throw new LedgerError('WRONG_SESSION', '只能处理当前对话的保存请求', 403)
+    if (!['pending', 'failed', 'validating'].includes(request.status)) throw new LedgerError('REQUEST_ALREADY_DONE', `该请求已经是 ${request.status} 状态`, 409)
+    const db = this.catalog.getDatabase(request.database_id)
+    if (!db) throw new LedgerError('DATABASE_NOT_FOUND', '目标数据库不存在', 404)
+    this.catalog.updateSaveRequest(request.id, { status: 'validating', error: '' })
+    try {
+      const snap = await readSession(sessionId)
+      const events = Array.isArray(snap?.events) ? snap.events : []
+      if (!events.length) throw new Error('DSH 没有返回该会话的持久事件')
+      const wantedTurns = new Set(request.turns.map((t) => Number(typeof t === 'object' ? t.turn_no ?? t.turn : t)).filter(Number.isSafeInteger))
+      if (!wantedTurns.size) throw new Error('没有选择有效的轮次')
+      // Map events without explicit turn to the latest turn/start, same rule as durable logs.
+      let current = 0; const selected = []
+      for (const e of events) {
+        const d = e?.data ?? {}
+        if (e.type === 'turn/start' && Number.isSafeInteger(d.turn)) current = d.turn
+        const t = Number.isSafeInteger(d.turn) ? d.turn : current
+        if (wantedTurns.has(t)) selected.push(e)
+      }
+      if (!selected.length) throw new Error('选中的轮次在会话日志里不存在')
+      const store = this.store(db.id); let inserted = 0; let maxSeq = 0
+      for (const e of selected) { const r = store.ingestEvent(sessionId, snap.header ?? {}, e, 'manual'); if (r.inserted || r.raw_inserted) inserted++; maxSeq = Math.max(maxSeq, e.seq ?? 0) }
+      const roundIds = []
+      for (const t of wantedTurns) { const row = store.db.prepare('SELECT id FROM rounds WHERE session_id = ? AND turn_no = ?').get(sessionId, t); if (row) roundIds.push(row.id) }
+      if (!roundIds.length) throw new Error('选中轮次没有形成可用的对话记录')
+      this.catalog.markArchived(sessionId, db.id, maxSeq, now(), roundIds.length)
+      const updated = this.catalog.updateSaveRequest(request.id, { status: 'archived', error: '' })
+      const cards = roundIds.map((rid) => ({ ...store.listRounds({ limit: 500 }).find((x) => x.id === rid), database_code: db.code })).filter((x) => x.id)
+      return { ok: true, request: updated, database: { code: db.code, name: db.name }, inserted_events: inserted, rounds: cards, label: this.catalog.archiveState(sessionId).label, next: '原文与完整过程已归档。请逐轮决定是否整理：对每一轮调用 ledger_organize，填入摘要、关键词、核心结论与原子条目；写入按确认/信任规则执行。' }
+    } catch (e) {
+      this.catalog.updateSaveRequest(request.id, { status: 'failed', error: e.message })
+      throw new LedgerError('ARCHIVE_FAILED', `归档失败：${e.message}`, 500)
+    }
+  }
+
+  proposeOrganize(sessionId, args) {
+    const db = this.catalog.assertAiAccess(sessionId, args.database_code || args.database_code === '' ? args.database_code : args.db_code)
+    const store = this.store(db.id); const row = store.getRound(args.round_id)
+    if (!row) throw new LedgerError('ROUND_NOT_FOUND', '该轮次不在目标数据库中', 404)
+    const payload = { round_id: row.id, title: args.title ?? row.title, summary: args.summary ?? row.summary, core_conclusion: args.core_conclusion ?? row.core_conclusion, keywords: args.keywords ?? JSON.parse(row.keywords_json || '[]'), entries: [] }
+    if (payload.title.trim().length === 0) throw new LedgerError('TITLE_REQUIRED', '整理结果需要非空标题')
+    if (!Array.isArray(args.entries) || args.entries.length === 0) throw new LedgerError('ENTRIES_REQUIRED', '请逐条给出整理出的原子条目；确实没有可保留知识时至少保留本轮摘要并说明。')
+    if (args.entries.length > 40) throw new LedgerError('TOO_MANY_ENTRIES', '单轮最多 40 个条目，请合并重复内容')
+    const changes = []
+    const beforeRound = { title: row.title, summary: row.summary, core_conclusion: row.core_conclusion, keywords: JSON.parse(row.keywords_json || '[]') }
+    const afterRound = { title: payload.title, summary: payload.summary, core_conclusion: payload.core_conclusion, keywords: payload.keywords }
+    if (JSON.stringify(beforeRound) !== JSON.stringify(afterRound)) changes.push({ type: 'update', collection: 'round_card', id: row.id, title: payload.title, before: beforeRound, after: afterRound })
+    for (const raw of args.entries) {
+      const kind = String(raw.kind ?? ''); const title = one(raw.title); const content = String(raw.content ?? '').trim()
+      if (!ENTRY_KINDS.includes(kind)) throw new LedgerError('BAD_ENTRY_KIND', `kind 必须是 ${ENTRY_KINDS.join(' / ')} 之一`)
+      if (!title || !content) throw new LedgerError('BAD_ENTRY', '每个条目的 title 和 content 都不能为空')
+      const confidence = raw.confidence == null ? 0.85 : Number(raw.confidence)
+      if (!Number.isFinite(confidence) || confidence < 0 || confidence > 1) throw new LedgerError('BAD_CONFIDENCE', 'confidence 必须在 0 到 1 之间')
+      payload.entries.push({ round_id: row.id, kind, title: title.slice(0, 240), content, confidence })
+      const old = store.db.prepare('SELECT * FROM round_entries WHERE round_id=? AND kind=? AND title=?').get(row.id, kind, title.slice(0, 240))
+      changes.push({ type: old ? 'update' : 'create', collection: 'knowledge_entry', id: old?.id ?? null, title: title.slice(0, 240), before: old ? { kind: old.kind, title: old.title, content: old.content, status: old.status, confidence: old.confidence } : null, after: { kind, title: title.slice(0, 240), content, status: 'active', confidence } })
+    }
+    if (!changes.length) throw new LedgerError('NO_CHANGES', '没有产生任何变更，无需写入')
+    return this.#propose(sessionId, db, 'organize', `整理轮次《${one(payload.title, 48)}》：${changes.filter((c) => c.collection === 'knowledge_entry').length} 条知识，1 张索引卡`, args.reason ?? '', { changes, database: db.code }, payload)
+  }
+
+  proposeWrite(sessionId, args) {
+    const db = this.catalog.assertAiAccess(sessionId, args.database_code || args.db_code)
+    const store = this.store(db.id); const action = args.action
+    if (action === 'delete') {
+      const ids = [...new Set((Array.isArray(args.entry_ids) ? args.entry_ids : []).map(String))]
+      if (!ids.length) throw new LedgerError('IDS_REQUIRED', '删除需要 entry_ids')
+      const changes = []
+      for (const eid of ids) {
+        const old = store.db.prepare('SELECT e.*, r.session_id, r.title AS round_title FROM round_entries e JOIN rounds r ON r.id=e.round_id WHERE e.id=?').get(eid)
+        if (!old) throw new LedgerError('ENTRY_NOT_FOUND', `条目 ${eid} 不存在于 ${db.code}`, 404)
+        if (old.session_id !== sessionId) throw new LedgerError('CROSS_SESSION_DELETE', '只能删除当前对话归档记录中的条目', 403)
+        if (old.status !== 'active') continue
+        changes.push({ type: 'delete', collection: 'knowledge_entry', id: old.id, title: old.title, before: { kind: old.kind, content: old.content, status: old.status }, after: { status: 'archived' } })
+      }
+      if (!changes.length) throw new LedgerError('NO_CHANGES', '这些条目已经归档，没有可应用的变更')
+      return this.#propose(sessionId, db, 'delete', `归档 ${changes.length} 条知识条目（软删除，可追溯）`, args.reason ?? '', { changes, database: db.code }, { entry_ids: changes.map((c) => c.id) })
+    }
+    if (action !== 'upsert') throw new LedgerError('BAD_ACTION', 'action 必须是 upsert 或 delete')
+    const entries = Array.isArray(args.entries) ? args.entries : []
+    if (!entries.length || entries.length > 60) throw new LedgerError('BAD_ENTRIES', 'upsert.entries 需要 1 到 60 项')
+    const changes = []; const payloadEntries = []
+    for (const raw of entries) {
+      const row = store.getRound(raw.round_id); if (!row) throw new LedgerError('ROUND_NOT_FOUND', `轮次 ${raw.round_id} 不在 ${db.code}`, 404)
+      const kind = String(raw.kind ?? ''); const title = one(raw.title); const content = String(raw.content ?? '').trim()
+      if (!ENTRY_KINDS.includes(kind)) throw new LedgerError('BAD_ENTRY_KIND', `kind 必须是 ${ENTRY_KINDS.join(' / ')} 之一`)
+      if (!title || !content) throw new LedgerError('BAD_ENTRY', '每个条目的 title 和 content 都不能为空')
+      const confidence = raw.confidence == null ? 0.85 : Number(raw.confidence); if (!Number.isFinite(confidence) || confidence < 0 || confidence > 1) throw new LedgerError('BAD_CONFIDENCE', 'confidence 必须在 0 到 1 之间')
+      payloadEntries.push({ round_id: row.id, kind, title: title.slice(0, 240), content, confidence })
+      const old = store.db.prepare('SELECT * FROM round_entries WHERE round_id=? AND kind=? AND title=?').get(row.id, kind, title.slice(0, 240))
+      changes.push({ type: old ? 'update' : 'create', collection: 'knowledge_entry', id: old?.id ?? null, title: title.slice(0, 240), round_id: row.id, before: old ? { kind: old.kind, title: old.title, content: old.content, status: old.status, confidence: old.confidence } : null, after: { kind, title: title.slice(0, 240), content, status: 'active', confidence } })
+    }
+    return this.#propose(sessionId, db, 'upsert', `写入或更新 ${changes.length} 条知识条目到 ${db.name}`, args.reason ?? '', { changes, database: db.code }, { entries: payloadEntries })
+  }
+
+  #propose(sessionId, db, kind, summary, reason, preview, payload) {
+    const op = this.catalog.createOperation({ sessionId, databaseId: db.id, kind, summary, reason, preview, payload })
+    const policy = this.catalog.getPolicy(sessionId)
+    if (policy.trust_mode) {
+      const applied = this.applyOperation(op.id, { trusted: true })
+      return { ok: true, applied: applied.status === 'applied', trusted_mode: true, operation: applied, message: applied.status === 'applied' ? '信任模式：已强制生成备份并写入。' : `写入失败：${applied.error}` }
+    }
+    return { ok: true, applied: false, requires_confirmation: true, trusted_mode: false, operation: op, message: '变更尚未写入。已生成逐项前后预览；必须由用户在弹窗中确认（可同时决定是否开启本对话信任模式）。' }
+  }
+
+  applyOperation(opId, { trusted = false, confirmedByUser = false } = {}) {
+    const op = this.catalog.getOperationRaw(opId)
+    if (!op) throw new LedgerError('OPERATION_NOT_FOUND', '找不到变更操作', 404)
+    if (op.status !== 'pending') throw new LedgerError('OPERATION_NOT_PENDING', `该操作已是 ${op.status} 状态`, 409)
+    const db = this.catalog.getDatabase(op.database_id)
+    if (!db) throw new LedgerError('DATABASE_NOT_FOUND', '目标数据库不存在', 404)
+    const ts = new Date().toISOString().replace(/[-:.TZ]/g, '').slice(0, 14)
+    let backup = null
+    try {
+      const path = join(this.backupsDir, `${safeFile(db.code)}_${ts}_${op.id}_${randomBytes(2).toString('hex')}.sqlite3`)
+      const written = this.store(db.id).backupTo(path)
+      const checksum = createHash('sha256').update(readFileSync(path)).digest('hex')
+      backup = this.catalog.addBackup({ id: `bk_${randomBytes(6).toString('hex')}`, database_id: db.id, operation_id: op.id, session_id: op.session_id, reason: `${trusted ? '信任模式自动写入' : '用户确认写入'}：${op.summary}`, path, bytes: written.bytes, checksum })
+      const store = this.store(db.id)
+      let result
+      if (op.kind === 'organize') {
+        result = store.applyRoundAnnotation(op.payload.round_id, op.payload, trusted ? 'agent-trusted' : 'agent-confirmed')
+        for (const req of this.catalog.listSaveRequests({ sessionId: op.session_id, databaseId: db.id, status: 'archived', limit: 100 })) {
+          if (!req.turns.length) continue
+          const ids = req.turns.map((t) => Number(typeof t === 'object' ? t.turn_no ?? t.turn : t)).filter(Number.isSafeInteger)
+          const all = ids.length > 0 && ids.every((t) => { const r = store.db.prepare('SELECT annotated_at FROM rounds WHERE session_id=? AND turn_no=?').get(op.session_id, t); return r?.annotated_at != null })
+          if (all) this.catalog.updateSaveRequest(req.id, { status: 'organized' })
+        }
+      } else if (op.kind === 'upsert') result = store.upsertRoundEntries(op.payload.entries, 'agent')
+      else if (op.kind === 'delete') result = store.deleteRoundEntries(op.payload.entry_ids)
+      else throw new Error(`未知操作类型 ${op.kind}`)
+      return this.catalog.finishOperation(op.id, { status: 'applied', result: { ...result, backup_id: backup.id }, backupId: backup.id, appliedAt: now() })
+    } catch (e) {
+      return this.catalog.finishOperation(op.id, { status: 'failed', error: e.message, backupId: backup?.id ?? null })
+    }
+  }
+
+  confirmOperation(opId, { trustMode = false } = {}) {
+    const op = this.catalog.getOperationRaw(opId)
+    if (!op) throw new LedgerError('OPERATION_NOT_FOUND', '找不到变更操作', 404)
+    if (op.status !== 'pending') throw new LedgerError('OPERATION_NOT_PENDING', `该操作已是 ${op.status} 状态`, 409)
+    if (trustMode === true) this.catalog.setPolicy(op.session_id, { trust_mode: true })
+    return this.applyOperation(op.id, { confirmedByUser: true })
+  }
+  rejectOperation(opId) {
+    const op = this.catalog.getOperationRaw(opId)
+    if (!op) throw new LedgerError('OPERATION_NOT_FOUND', '找不到变更操作', 404)
+    if (op.status !== 'pending') throw new LedgerError('OPERATION_NOT_PENDING', `该操作已是 ${op.status} 状态`, 409)
+    this.catalog.finishOperation(op.id, { status: 'rejected' }); return this.catalog.getOperation(op.id)
+  }
+
+  /** Restore a verified backup. The current file is retained beside it, never discarded. */
+  restoreBackup(backupId) {
+    const b = this.catalog.db.prepare('SELECT * FROM backups WHERE id=?').get(String(backupId ?? ''))
+    if (!b) throw new LedgerError('BACKUP_NOT_FOUND', '找不到该备份', 404)
+    const db = this.catalog.getDatabase(b.database_id)
+    if (!db) throw new LedgerError('DATABASE_NOT_FOUND', '备份对应的数据库已不在目录中', 404)
+    if (!existsSync(b.path)) throw new LedgerError('BACKUP_MISSING', '备份文件已不存在', 404)
+    const sum = createHash('sha256').update(readFileSync(b.path)).digest('hex')
+    if (b.checksum && sum !== b.checksum) throw new LedgerError('BACKUP_CHECKSUM_MISMATCH', '备份校验失败，文件可能已损坏或被改动', 409)
+    this.#closeStore(db.id)
+    const stamp = new Date().toISOString().replace(/[-:.TZ]/g, '').slice(0, 14)
+    if (existsSync(db.db_path)) renameSync(db.db_path, `${db.db_path}.before-restore-${stamp}`)
+    for (const suffix of ['-wal', '-shm']) { try { rmSync(db.db_path + suffix, { force: true }) } catch {} }
+    copyFileSync(b.path, db.db_path)
+    this.store(db.id); this.catalog.touchDatabase(db.id)
+    return { ok: true, restored_backup: b.id, database: db.code, previous_file: `${db.db_path}.before-restore-${stamp}` }
+  }
+}
+
+export { LedgerError, ROUND_LAYERS }

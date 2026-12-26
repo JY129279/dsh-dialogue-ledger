@@ -1,0 +1,7 @@
+- insert:
+    - id: dialogue-ledger
+      name: dsh-dialogue-ledger
+      config:
+        dbPath: ''
+        capture: true
+        # v2 起新对话默认不自动镜像；在对话的“逐语”子页按对话选择自动或手动。
