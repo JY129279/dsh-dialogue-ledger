@@ -62,7 +62,7 @@ export function createLedgerTools({ ctx, hub, config }) {
   const current = (exec, explicit) => { const id = explicit || sessionIdFrom(exec); if (!id) throw new Error('无法确定当前对话 ID'); return String(id) }
 
   tools.push(tool('ledger_catalog',
-    '逐语数据库的首选入口：读取为当前对话生成的调用文档。只列当前对话已获授权的虚拟目录、数据库暗号（code）、说明与关键词，不暴露真实磁盘路径。先读它，再用 ledger_browse 按暗号逐层查找；不要猜文件位置。',
+    '逐语数据库（本机已安装的对话知识库／台账，不是外部业务库）的首选入口。用户问能否访问数据库、知识库、台账、逐语或要查历史记录时，先调用本工具，不要先查插件市场或回答“没有数据库工具”。读取当前对话的调用文档：列明 AI 访问是否开启、已授权的虚拟目录、数据库暗号（code）、说明与关键词，不暴露真实磁盘路径。再用 ledger_browse 按暗号逐层查找；不要猜文件位置。',
     { max_chars: { type: 'integer', minimum: 1024, maximum: 40000, description: '输出字符上限。' } },
     async (_args, exec) => hub.guide(current(exec)), 24000))
 
@@ -148,7 +148,7 @@ export function createLedgerTools({ ctx, hub, config }) {
     }, async (args, exec) => hub.proposeWrite(current(exec), args), 28000))
 
   tools.push(tool('ledger_status',
-    '只读查看当前对话的逐语状态：AI 开关、可访问数据库暗号、只读/信任模式、A/B 入库标记、最后成功录入时间与位置、待处理保存请求/待确认操作。写操作返回 requires_confirmation 后可查看对应 operation。',
+    '只读查看当前对话的逐语数据库状态：AI 开关、可访问数据库暗号、只读/信任模式、A/B 入库标记、最后成功录入时间与位置、待处理保存请求/待确认操作。写操作返回 requires_confirmation 后可查看对应 operation。',
     { operation_id: { type: 'string', description: '可选；读取某个变更操作的状态和结果。' }, max_chars: { type: 'integer', minimum: 1024, maximum: 40000, default: 16000 } },
     async (args, exec) => {
       const sid = current(exec)

@@ -4,7 +4,7 @@ import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
 const root = join(dirname(fileURLToPath(import.meta.url)), '..')
-const files = ['index.js', 'client.js', ...['store', 'catalog', 'hub', 'tools', 'server', 'manager', 'organizer'].map((x) => `src/${x}.js`), 'vendor/dsh-chat-prune-upstream/lib/index.js']
+const files = ['index.js', 'client.js', ...['store', 'catalog', 'hub', 'tools', 'server', 'manager', 'organizer', 'routing'].map((x) => `src/${x}.js`), 'vendor/dsh-chat-prune-upstream/lib/index.js']
 for (const file of files) {
   const r = spawnSync(process.execPath, ['--check', join(root, file)], { encoding: 'utf8' })
   if (r.status !== 0) { console.error(`语法检查失败 ${file}\n${r.stderr}`); process.exit(1) }

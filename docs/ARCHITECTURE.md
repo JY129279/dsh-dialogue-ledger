@@ -2,12 +2,12 @@
 
 ## 分层
 
-1. **DSH 宿主半** `index.js`：仅注册 9 个 AI 工具、`session/event` 监听与同源 HTTP fetch 路由；不再无条件镜像所有会话。监听器先同步归档原文，再把 `turn/end` 通知交给后台整理器。
+1. **DSH 宿主半** `index.js`：注册 9 个 AI 工具、数据库路由提示、`session/event` 监听与同源 HTTP fetch 路由；不再无条件镜像所有会话。监听器先同步归档原文，再把 `turn/end` 通知交给后台整理器。`src/routing.js` 只向 `systemPrompt` 的 `TOOLS_SDK` 段添加紧凑的发现说明，真正的权限、范围与读写规则仍由工具实时返回的 `ledger_catalog` 与 hub 守卫决定。
 2. **控制面** `src/catalog.js`：`catalog.sqlite3`。虚拟目录是纯数据关系；数据库路径独立；会话策略与可访问范围默认拒绝。
 3. **内容库** `src/store.js`：每个数据库独立 SQLite。`raw_events` 是原文权威，`rounds` 是可重建的索引投影，`round_entries` 是整理结果。旧 v1 表保留兼容。
 4. **编排** `src/hub.js`：调用文档、目录暗号、逐层读取、手动保存请求、入档进度、变更预览、信任备份、操作应用、恢复，以及写入备份的 24 小时保留期、自动清理和手动删除。
 5. **后台整理** `src/organizer.js`：有界并行调度器。消费 `organizer_jobs`（自动/手动逐轮整理）、`curation_runs`（整段对话筛选）和 `curation_items`（筛选选中的逐轮整理）三种持久任务。实时原文落库后，在完整回合结束时用有界输入调用主模型直连或真实 DSH 子代理，校验结构化结果，再走同一个 `proposeOrganize` 写入闸门。手动标记的请求也由后台先归档原文，再为所选每轮排整理任务，不依赖当前对话下一次调用工具。
-6. **AI 外观** `src/tools.js`：9 个工具只接受当前 agent 的 sessionId，所有范围判定在 hub/catalog，不信任模型传入的其他会话。
+6. **AI 外观** `src/tools.js` + `src/routing.js`：9 个工具只接受当前 agent 的 sessionId，所有范围判定在 hub/catalog，不信任模型传入的其他会话；路由提示只负责让模型发现已安装的逐语数据库，`ledger_catalog` 的 `ai_enabled` 与授权范围仍是实时依据。
 7. **浏览器半** `client.js`：原生 `window.__ModuleLoader__.load`、React 来自宿主；注册 conversation.view、sidebar.footer.action、sidebar.workspaces.session.row.action。不使用 iframe、不读取别的插件 DOM。界面把协议枚举译成中文，内部字段名只作为悬停提示。
 8. **同源接口** `src/server.js`：`/api/dialogue-ledger/*`，只由插件客户端与验证调用。没有独立开放端口。`/session` 与 `/curation` 返回后台任务状态及当前整理执行者，`/organizer/retry` 重排失败或取消任务，`/organizer/config` 持久化全局执行偏好。
 9. **会话管理** `src/manager.js`：风险判定 + vendored prune 的文件系统删除/工作区操作；`createEmbeddedRuntime` 绑定同一副本的压缩/解压、会话包、自动压缩、来源盘点、桌面重启和 agent 生命周期跟踪。
