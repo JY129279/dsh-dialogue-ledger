@@ -1,5 +1,13 @@
 # 逐语 v2 架构
 
+> **v2.5.0 加固说明（优先于下文早期版本的描述）**：本文其余部分保留了 2.1–2.4 的设计脉络，其中涉及“恢复点”“截取最近 500 条”“遗漏决定按保留”“子代理仅靠提示词约束”“高水位即安全”的段落是旧实现，已由本节和 [2.5.0 发布说明](RELEASE-2.5.0.md) 取代。
+>
+> - **原文完整性证明**：`catalog.archive_coverage(session_id,database_id,turn_no,start_seq,end_seq,event_count,digest,origin,verified_at)` 保存逐轮清单；`LedgerStore.archiveCoverageForTurn` 从内容库真实 `raw_events` 重算，`LedgerHub.verifyArchiveCoverage` 同时比对源日志、清单与库内实际行的范围、数量、SHA-256。`riskFor` 不再用 `last_saved_seq` 或墙钟时间判断 safe；旧版只有 `archive_progress` 的记录为 `PARTIAL_ARCHIVE`，篡改/丢失为 `ARCHIVE_UNVERIFIED`，有任何空洞或新增内容都需确认。`archive_progress` 仅保留进度与 A/B 兼容展示。
+> - **子代理运行时隔离**：`LedgerOrganizer.#ensureIsolatedPreset` 通过宿主 `agentPresets.register({ id:'dialogue-ledger-tool-free-organizer', plugins:[] })` 注册空组合，`startActivation` 显式传该 `agentPreset`；要求 provider `capabilities.agentPreset === true` 且支持 `outputSchema`。`SUBAGENT_GUARD` 仅作纵深提示，不再是隔离依据。`auto` 在隔离不可用/注册失败时退回无业务工具的主模型直连，`subagent` 明确失败。停止/HMR 释放预设注册。
+> - **一键查重失败关闭**：`LedgerStore.listAllActiveRoundEntries()` 返回全库有效知识；`buildDedupInput(drafts,existing,{maxChars})` 完整列出全部标题正文，超过上限抛 `DEDUP_INPUT_OVER_BUDGET`，绝不截断或调用审核模型。`normalizeDedup` 只接受 `typeof keep === 'boolean'`；缺项、错型、重复 draft_id 均为无有效决定。自动循环对整轮先分类：有任何未决条目则整轮保持 `awaiting_confirmation` 与原待审操作不动；只有整轮每条均显式决定才按 true 保留 / false 剔除。畸形响应结构/超预算标为待审并可在修复后只重跑审核；模型调用错误仍是 failed 且零写入。所有写入继续经回滚基线与原子提交。
+> - **命名与长期留存**：用户界面及工具说明把临时快照称为“批量回滚基线”，明示复用会回滚同期其他对话的后续写入、同盘保存、默认 24 小时自动删除、不是长期备份。`LedgerHub.exportDatabase` 产生可带走的独立 SQLite 文件并返回 SHA-256；`LedgerHub.importDatabase` 在私有未登记文件中只读校验大小、SQLite 魔数、可选哈希、`integrity_check` 与必要表，再作为新库登记，不覆盖原库。
+> - **外发披露与仅本地门禁**：`LedgerOrganizer.privacyStatus` 返回当前 provider/model、各阶段具体外发类别和本地路线判定；`setPrivacy('local-only')` 后 `#route` 在任何模型调用前拒绝不在 `KNOWN_LOCAL_PROVIDERS` 或 `organizerLocalProviders` 白名单中的路线，不自动降级云端。原始 SQLite 本地保存与模型推断位置分开说明；模式依赖宿主实际配置的本地模型，不是插件内置推理。
+
 ## 分层
 
 1. **DSH 宿主半** `index.js`：注册 9 个 AI 工具、数据库路由提示、`session/event` 监听与同源 HTTP fetch 路由；不再无条件镜像所有会话。监听器先同步归档原文，再把 `turn/end` 通知交给后台整理器。`src/routing.js` 只向 `systemPrompt` 的 `TOOLS_SDK` 段添加紧凑的发现说明，真正的权限、范围与读写规则仍由工具实时返回的 `ledger_catalog` 与 hub 守卫决定。

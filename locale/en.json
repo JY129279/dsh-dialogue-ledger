@@ -1,6 +1,6 @@
 {
   "meta": {
     "title": "Dialogue ledger",
-    "description": "A local, multi-database conversation archive inside DSH: virtual folders, search, per-conversation consent, tiered reading, previewed and backed-up writes, A/B retention labels, and guarded conversation management."
+    "description": "A multi-database conversation archive inside DSH: virtual folders, tiered reading, per-turn proof of archived raw content, fail-closed independent deduplication, tool-free organizer subagents, explicit model-transfer disclosure with a local-only gate, batch rollback baselines, and portable full SQLite export/restore."
   }
 }

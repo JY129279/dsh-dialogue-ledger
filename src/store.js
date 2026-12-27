@@ -16,9 +16,28 @@ const nowMs = () => Date.now()
 const sha256 = (text) => createHash('sha256').update(text, 'utf8').digest('hex')
 const oneLine = (text) => String(text ?? '').replace(/\s+/g, ' ').trim()
 
+/** Stable representation used both when an event is stored and when archived coverage is recomputed. */
+export function archiveEventText(event) {
+  return JSON.stringify(event, (_key, item) => typeof item === 'bigint' ? item.toString() : item)
+}
+
+/**
+ * Content proof for an ordered list of raw events. Sequence numbers and the
+ * complete serialized events are both bound into the digest, so matching only
+ * a high-water mark can never pass this check.
+ */
+export function digestArchiveRows(rows) {
+  const hash = createHash('sha256')
+  for (const row of rows) {
+    hash.update(String(row.seq), 'utf8'); hash.update('\0', 'utf8')
+    hash.update(String(row.raw_json), 'utf8'); hash.update('\n', 'utf8')
+  }
+  return hash.digest('hex')
+}
+
 function jsonSafe(value) {
   try {
-    return JSON.stringify(value, (_key, item) => typeof item === 'bigint' ? item.toString() : item)
+    return archiveEventText(value)
   } catch {
     try { return JSON.stringify({ unavailable: true, type: typeof value }) } catch { return '{}' }
   }
@@ -375,11 +394,22 @@ export class LedgerStore {
           message_count = message_count + ? WHERE id = ?
       `).run(event.seq, message?.eventTime ?? (Number.isFinite(event.time) ? Math.trunc(event.time) : now), inserted ? 1 : 0, sessionId)
       this.db.exec('COMMIT')
-      return { inserted, raw_inserted: rawInserted, irrelevant: !message, role: message?.role, seq: event.seq }
+      return { inserted, raw_inserted: rawInserted, irrelevant: !message, role: message?.role, seq: event.seq, turn_no: turnNo }
     } catch (error) {
       try { this.db.exec('ROLLBACK') } catch {}
       throw error
     }
+  }
+
+  /**
+   * Recompute the proof from the authoritative raw rows in this content DB.
+   * Coverage manifests are never accepted on the strength of a catalog row alone.
+   */
+  archiveCoverageForTurn(sessionId, turnNo) {
+    if (!Number.isSafeInteger(turnNo) || turnNo <= 0) return null
+    const rows = this.db.prepare('SELECT seq, raw_json FROM raw_events WHERE session_id = ? AND turn_no = ? ORDER BY seq ASC').all(sessionId, turnNo)
+    if (!rows.length) return null
+    return { turn_no: turnNo, start_seq: rows[0].seq, end_seq: rows[rows.length - 1].seq, event_count: rows.length, digest: digestArchiveRows(rows) }
   }
 
   /** Rebuild one indexed round from its authoritative raw events. Must run inside a transaction. */
@@ -581,6 +611,14 @@ export class LedgerStore {
       SELECT e.*, r.session_id, r.turn_no, r.title AS round_title FROM round_entries e JOIN rounds r ON r.id = e.round_id
       WHERE e.status = 'active' ORDER BY e.updated_at DESC LIMIT ?
     `).all(Math.max(1, Math.min(Number(limit) || 100, 500)))
+  }
+
+  /** Complete active knowledge set. Used where a truncated prefix would be unsafe (automatic dedup). */
+  listAllActiveRoundEntries() {
+    return this.db.prepare(`
+      SELECT e.*, r.session_id, r.turn_no, r.title AS round_title FROM round_entries e JOIN rounds r ON r.id = e.round_id
+      WHERE e.status = 'active' ORDER BY e.updated_at DESC, e.id DESC
+    `).all()
   }
 
   /** Keyword fallback across cards and archived text. Terms are ANDed; literal, case-insensitive. */

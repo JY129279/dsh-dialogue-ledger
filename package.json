@@ -1,6 +1,6 @@
 {
   "name": "dsh-dialogue-ledger",
-  "version": "2.4.1",
+  "version": "2.5.0",
   "description": "逐语：DSH 内可拖拽的多数据库对话档案柜。完整保存对话过程，按目录暗号分层读取；可由独立 DSH 子代理并行筛选与整理，写入先预览后逐项备份，支持一次确认多条，并统一管理会话删除与留存提醒。",
   "license": "MIT",
   "private": false,

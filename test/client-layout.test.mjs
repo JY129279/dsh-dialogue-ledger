@@ -58,7 +58,7 @@ test('数据库页保留独立滚动，其余三个子页统一进入可纵向�
 
 test('四个子页把会话留存与存储维护合成一个入口、一份列表', () => {
   const overlay = functionSource('LedgerOverlay', 'LedgerSidebarAction')
-  assert.ok(overlay.includes("[['databases', '数据库目录与主动搜索'], ['curation', 'AI 整理选取入库'], ['sessions', '会话管理与存储维护'], ['backups', '写入备份与恢复']]"), '四个子页按新顺序排列')
+  assert.ok(overlay.includes("[['databases', '数据库目录与主动搜索'], ['curation', 'AI 整理选取入库'], ['sessions', '会话管理与存储维护'], ['backups', '回滚基线与完整导出']]"), '四个子页按新顺序排列，备份页名称准确反映批量回滚基线与可带走导出')
 
   const unified = functionSource('SessionMaintenancePanel', 'CurationPanel')
   assert.match(unified, /const inventory = await api\('\/inventory'\)/, '一次宿主盘点同时取得 A/B 留存与存储状态')

@@ -123,7 +123,7 @@ export function createLedgerTools({ ctx, hub, config }) {
     required: ['kind', 'title', 'content'], additionalProperties: false,
   }
   tools.push(tool('ledger_organize',
-    '把一个已归档轮次整理成索引卡和逐条原子知识。必须给出目标数据库暗号、轮次 ID、标题、摘要、关键词、核心结论与 entries（每条含 kind/title/content，可选 confidence）。仅基于该轮完整内容，不编造未出现的信息。此操作是写入：非信任模式只生成前后差异预览并等待用户弹窗确认；信任模式自动写，但写入前仍须确保有可用的整库恢复点（按已设置的备份节奏复用或新建）。返回 applied 或 requires_confirmation 与 operation。',
+    '把一个已归档轮次整理成索引卡和逐条原子知识。必须给出目标数据库暗号、轮次 ID、标题、摘要、关键词、核心结论与 entries（每条含 kind/title/content，可选 confidence）。仅基于该轮完整内容，不编造未出现的信息。此操作是写入：非信任模式只生成前后差异预览并等待用户弹窗确认；信任模式自动写，但写入前仍须确保有可用的整库批量回滚基线（按所选节奏复用或新建同盘临时快照，不等于长期备份）。返回 applied 或 requires_confirmation 与 operation。',
     {
       database_code: { type: 'string', description: '目标数据库暗号，例如 DB-XXXX。' },
       round_id: { type: 'string' },
@@ -137,7 +137,7 @@ export function createLedgerTools({ ctx, hub, config }) {
     }, async (args, exec) => hub.proposeOrganize(current(exec), { ...args, database_code: args.database_code }), 28000))
 
   tools.push(tool('ledger_write',
-    '对当前对话已归档且获授权的数据库提出知识条目变更。action=upsert：entries 每项需 round_id/kind/title/content/可选 confidence；action=delete：填 entry_ids，只能软归档当前会话来源的条目，原文与历史保留。默认只读：非信任模式返回逐项前后差异并等待用户界面确认；信任模式自动写，但写入前仍须确保整库恢复点可用（按已设置的备份节奏复用或新建）。每次只提出一个明确的变更原因。',
+    '对当前对话已归档且获授权的数据库提出知识条目变更。action=upsert：entries 每项需 round_id/kind/title/content/可选 confidence；action=delete：填 entry_ids，只能软归档当前会话来源的条目，原文与历史保留。默认只读：非信任模式返回逐项前后差异并等待用户界面确认；信任模式自动写，但写入前仍须确保整库批量回滚基线可用（按所选节奏复用或新建同盘临时快照）。恢复基线会回滚其后所有写入，长期留存请使用独立导出。每次只提出一个明确的变更原因。',
     {
       database_code: { type: 'string' },
       action: { type: 'string', enum: ['upsert', 'delete'] },

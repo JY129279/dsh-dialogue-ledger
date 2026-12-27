@@ -82,6 +82,18 @@ export class LedgerCatalog {
         last_saved_seq INTEGER NOT NULL, last_saved_at INTEGER NOT NULL, rounds INTEGER NOT NULL DEFAULT 0,
         PRIMARY KEY (session_id, database_id)
       );
+      -- One manifest row per saved native turn. The digest is a proof over the
+      -- complete seq + raw_json rows in the content DB, not a save watermark.
+      -- Rows created before this table existed have no manifest and are never
+      -- silently treated as full coverage.
+      CREATE TABLE IF NOT EXISTS archive_coverage (
+        session_id TEXT NOT NULL, database_id TEXT NOT NULL REFERENCES databases(id) ON DELETE CASCADE,
+        turn_no INTEGER NOT NULL, start_seq INTEGER NOT NULL, end_seq INTEGER NOT NULL,
+        event_count INTEGER NOT NULL, digest TEXT NOT NULL, origin TEXT NOT NULL DEFAULT 'manual',
+        verified_at INTEGER NOT NULL,
+        PRIMARY KEY (session_id, database_id, turn_no)
+      );
+      CREATE INDEX IF NOT EXISTS idx_archive_coverage_session ON archive_coverage(session_id, turn_no);
       CREATE TABLE IF NOT EXISTS session_notes (
         session_id TEXT PRIMARY KEY, note TEXT NOT NULL DEFAULT '', updated_at INTEGER NOT NULL
       );
@@ -418,15 +430,29 @@ export class LedgerCatalog {
     this.db.prepare(`INSERT INTO archive_progress(session_id,database_id,last_saved_seq,last_saved_at,rounds) VALUES (?,?,?,?,?)
       ON CONFLICT(session_id,database_id) DO UPDATE SET last_saved_seq=MAX(last_saved_seq,excluded.last_saved_seq),last_saved_at=MAX(last_saved_at,excluded.last_saved_at),rounds=MAX(rounds,excluded.rounds)`).run(sessionId, databaseId, seq, at, rounds)
   }
+  /** Publish a proof computed from the content DB's actual raw rows. Re-saving a turn replaces its proof. */
+  recordArchiveCoverage(sessionId, databaseId, proof, origin = 'manual', at = now()) {
+    const { turn_no: turnNo, start_seq: startSeq, end_seq: endSeq, event_count: eventCount, digest } = proof
+    if (!Number.isSafeInteger(turnNo) || turnNo <= 0 || !Number.isSafeInteger(startSeq) || !Number.isSafeInteger(endSeq) || endSeq < startSeq || !Number.isSafeInteger(eventCount) || eventCount <= 0 || typeof digest !== 'string' || !/^[a-f0-9]{64}$/.test(digest)) {
+      throw new LedgerError('BAD_COVERAGE_PROOF', '归档覆盖证明无效')
+    }
+    this.db.prepare(`INSERT INTO archive_coverage(session_id,database_id,turn_no,start_seq,end_seq,event_count,digest,origin,verified_at) VALUES (?,?,?,?,?,?,?,?,?)
+      ON CONFLICT(session_id,database_id,turn_no) DO UPDATE SET start_seq=excluded.start_seq,end_seq=excluded.end_seq,event_count=excluded.event_count,digest=excluded.digest,origin=excluded.origin,verified_at=excluded.verified_at`)
+      .run(sessionId, databaseId, turnNo, startSeq, endSeq, eventCount, digest, clean(origin, 24) || 'manual', at)
+  }
+  listArchiveCoverage(sessionId) {
+    return this.db.prepare(`SELECT c.*, d.name AS database_name, d.code AS database_code FROM archive_coverage c JOIN databases d ON d.id=c.database_id WHERE c.session_id=? ORDER BY c.turn_no ASC, c.verified_at DESC`).all(sessionId)
+  }
   archiveState(sessionId) {
     const rows = this.db.prepare(`SELECT p.*, d.name AS database_name, d.code AS database_code FROM archive_progress p JOIN databases d ON d.id=p.database_id WHERE p.session_id=? ORDER BY p.last_saved_at DESC`).all(sessionId)
+    const coverage = this.listArchiveCoverage(sessionId)
     // `archived` means the raw full-process record is already safely in a
     // database and only optional AI card organization is still pending.
     const pending = this.db.prepare("SELECT COUNT(*) AS n FROM save_requests WHERE session_id=? AND status IN ('pending','validating')").get(sessionId).n
     const failed = this.db.prepare("SELECT COUNT(*) AS n FROM save_requests WHERE session_id=? AND status='failed'").get(sessionId).n
     const lastSavedAt = rows.reduce((m, r) => Math.max(m, r.last_saved_at), 0) || null
     const lastSavedSeq = rows.reduce((m, r) => Math.max(m, r.last_saved_seq), -1)
-    return { label: rows.length ? 'A' : 'B', ever_saved: rows.length > 0, last_saved_at: lastSavedAt, last_saved_seq: rows.length ? lastSavedSeq : null, targets: rows, pending, failed }
+    return { label: rows.length ? 'A' : 'B', ever_saved: rows.length > 0, last_saved_at: lastSavedAt, last_saved_seq: rows.length ? lastSavedSeq : null, targets: rows, coverage, pending, failed }
   }
   noteText(sessionId) { return this.db.prepare('SELECT note FROM session_notes WHERE session_id=?').get(sessionId)?.note ?? '' }
   setNote(sessionId, note) { this.db.prepare('INSERT INTO session_notes(session_id,note,updated_at) VALUES (?,?,?) ON CONFLICT(session_id) DO UPDATE SET note=excluded.note,updated_at=excluded.updated_at').run(sessionId, clean(note, 2000), now()) }

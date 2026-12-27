@@ -9,6 +9,7 @@
 import * as prune from '../vendor/dsh-chat-prune-upstream/lib/index.js'
 import { readHostSession } from './tools.js'
 import { LedgerError } from './catalog.js'
+import { archiveEventText, digestArchiveRows } from './store.js'
 
 const ACTIVE_EVENT = new Set(['user/message', 'assistant/message', 'tool/call', 'tool/result'])
 const ACTIVITY_CONCURRENCY = 4
@@ -23,14 +24,27 @@ function liveSessionFor(ctx, sessionId) {
 
 function foldActivity(events) {
   let lastSeq = -1; let lastTime = 0; let lastType = ''
+  let currentTurn = 0; const perTurn = new Map()
   for (const e of events ?? []) {
+    if (Number.isSafeInteger(e?.seq) && e.seq >= 0) {
+      if (e.type === 'turn/start' && Number.isSafeInteger(e.data?.turn)) currentTurn = e.data.turn
+      const turn = Number.isSafeInteger(e.data?.turn) ? e.data.turn : currentTurn
+      let raw = ''
+      try { raw = archiveEventText(e) } catch { raw = '' }
+      if (!perTurn.has(turn)) perTurn.set(turn, { seqs: [], rows: [] })
+      const proof = perTurn.get(turn); proof.seqs.push(e.seq); proof.rows.push({ seq: e.seq, raw_json: raw })
+    }
     if (!ACTIVE_EVENT.has(e?.type)) continue
     if (e.type === 'user/message' && e.data?.source?.kind !== 'user') continue
     if (!Number.isSafeInteger(e.seq)) continue
     if (e.seq >= lastSeq) { lastSeq = e.seq; lastType = e.type }
     if (Number.isFinite(e.time)) lastTime = Math.max(lastTime, e.time)
   }
-  return { readable: true, last_seq: lastSeq, last_activity_at: lastTime || null, last_type: lastType || null }
+  const turns = [...perTurn.entries()].map(([turn_no, proof]) => ({
+    turn_no, start_seq: Math.min(...proof.seqs), end_seq: Math.max(...proof.seqs),
+    event_count: proof.rows.length, digest: digestArchiveRows(proof.rows),
+  }))
+  return { readable: true, last_seq: lastSeq, last_activity_at: lastTime || null, last_type: lastType || null, turns }
 }
 
 async function activityFor(ctx, sessionId, live = liveSessionFor(ctx, sessionId)) {
@@ -86,6 +100,7 @@ export class ConversationManager {
 
   async riskFor(sessionId, activity = null, revision = null) {
     const archive = this.hub.catalog.archiveState(sessionId)
+    const manifest = Array.isArray(archive.coverage) ? archive.coverage : []
     // Only an apparently clean A record needs the expensive event-log check.
     // B, pending and failed records are already classified by the catalog;
     // opening every native conversation here previously made first paint
@@ -93,14 +108,34 @@ export class ConversationManager {
     const needsActivity = archive.ever_saved && archive.failed === 0 && archive.pending === 0
     const act = activity ?? (needsActivity ? await this.#activity(sessionId, revision) : UNCHECKED_ACTIVITY)
     let level = 'safe'; let code = 'SAFE_ARCHIVED'; let reason = '该会话曾成功录入，上次录入后未发现新的对话内容。'
+    let coverage = { verified_turns: 0, total_turns: 0, manifest_rows: manifest.length, tampered_rows: 0 }
+    let verified = new Set()
     if (archive.failed > 0) { level = 'uncertain'; code = 'ARCHIVE_FAILED'; reason = `有 ${archive.failed} 个保存请求失败，原始会话删除后这些内容可能无法恢复。` }
     else if (archive.pending > 0) { level = 'uncertain'; code = 'ARCHIVE_PENDING'; reason = `有 ${archive.pending} 个保存请求尚未完成，不能视为已安全留存。` }
     else if (!archive.ever_saved) { level = 'never'; code = 'NEVER_ARCHIVED'; reason = '该会话从未成功录入逐语数据库。删除 DSH 原生会话后，其中的内容将无法再从原生日志恢复。' }
-    else if (!act.readable) { level = 'uncertain'; code = 'ACTIVITY_UNKNOWN'; reason = '无法读取该会话的持久日志来确认是否有新增内容，请先归档或明确确认后再删除。' }
-    else if ((archive.last_saved_seq != null && act.last_seq > archive.last_saved_seq) || (archive.last_saved_at && act.last_activity_at && act.last_activity_at > archive.last_saved_at)) {
-      level = 'new_content'; code = 'NEW_CONTENT_AFTER_SAVE'; reason = '该会话曾经录入（仍是 A），但最后一次成功录入之后还有新的对话活动，新增部分可能尚未保存。'
+    else if (!manifest.length) { level = 'uncertain'; code = 'PARTIAL_ARCHIVE'; reason = '只有旧版保存进度（A），没有逐轮原文覆盖清单；进度到过末尾不代表前面的内容都已保存，按部分存档处理，需确认后才能删除。' }
+    else if (!act.readable) { level = 'uncertain'; code = 'ACTIVITY_UNKNOWN'; reason = '无法读取该会话的持久日志来逐条核对覆盖清单，请先归档或明确确认后再删除。' }
+    else {
+      const proof = typeof this.hub.verifyArchiveCoverage === 'function' ? this.hub.verifyArchiveCoverage(sessionId, act.turns ?? []) : { verified: new Set(), manifest_rows: manifest.length, invalid_rows: manifest.length, tampered: manifest.length }
+      verified = proof.verified ?? new Set()
+      coverage = { verified_turns: verified.size, total_turns: (act.turns ?? []).length, manifest_rows: manifest.length, tampered_rows: proof.tampered ?? 0 }
+      const missing = (act.turns ?? []).filter((t) => !verified.has(t.turn_no))
+      if ((proof.tampered ?? 0) > 0) {
+        level = 'uncertain'; code = 'ARCHIVE_UNVERIFIED'; reason = '覆盖清单与存档数据库里的原始事件不一致（记录缺失或被改动），无法证明原文完整留存，需确认后再删除。'
+      } else if (!verified.size) {
+        level = 'uncertain'; code = 'PARTIAL_ARCHIVE'; reason = '覆盖清单与当前会话的原文不匹配，尚无任何一轮通过完整性核验，按部分存档待确认处理。'
+      } else if (missing.length) {
+        const coveredEnd = Math.max(...manifest.filter((r) => verified.has(r.turn_no)).map((r) => r.end_seq))
+        const knownTurns = new Set(manifest.map((r) => r.turn_no))
+        const onlyAppended = missing.every((t) => t.start_seq > coveredEnd || knownTurns.has(t.turn_no))
+        if (onlyAppended) {
+          level = 'new_content'; code = 'NEW_CONTENT_AFTER_SAVE'; reason = `已核验 ${verified.size} 轮原文；但覆盖清单之后又有新增或变化内容（${missing.length} 轮未覆盖），新增部分尚未完整保存。`
+        } else {
+          level = 'uncertain'; code = 'PARTIAL_ARCHIVE'; reason = `仅 ${verified.size}/${(act.turns ?? []).length} 轮通过原文完整性核验；${missing.map((t) => `第 ${t.turn_no} 轮`).join('、')} 没有覆盖证明，按部分存档待确认处理。`
+        }
+      }
     }
-    return { ...archive, ...act, level, code, reason, requires_ack: level !== 'safe', default_action: level === 'safe' ? 'allow' : 'warn' }
+    return { ...archive, ...act, turns: undefined, level, code, reason, coverage, requires_ack: level !== 'safe', default_action: level === 'safe' ? 'allow' : 'warn' }
   }
 
   async #rows() {
@@ -166,7 +201,7 @@ export class ConversationManager {
     const unique = [...new Set(sessionIds.map(String))]
     const items = []
     for (const id of unique) items.push({ id, risk: await this.riskFor(id) })
-    return { items, safe_ids: items.filter((x) => x.risk.level === 'safe').map((x) => x.id), blocked_ids: items.filter((x) => x.risk.level !== 'safe').map((x) => x.id), note: '未录入、录入后有新内容、失败或无法确认的项目一律列为 blocked，不能随批量一起静默删除。' }
+    return { items, safe_ids: items.filter((x) => x.risk.level === 'safe').map((x) => x.id), blocked_ids: items.filter((x) => x.risk.level !== 'safe').map((x) => x.id), note: '只有每一轮原文、事件范围和内容摘要都通过核验的项目才可静默清理；未录入、仅部分存档、旧版无覆盖证明、录入后有新内容、失败或无法确认的项目一律列为 blocked。' }
   }
 
   // ── Built-in storage maintenance / migration / restart ───────────────────

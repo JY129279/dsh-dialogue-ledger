@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test from 'node:test'
 import { LedgerHub } from '../src/hub.js'
-import { LedgerOrganizer, ORGANIZATION_OUTPUT_SCHEMA, SCREENING_OUTPUT_SCHEMA } from '../src/organizer.js'
+import { LedgerOrganizer, ORGANIZATION_OUTPUT_SCHEMA, SCREENING_OUTPUT_SCHEMA, ORGANIZER_PRESET_ID } from '../src/organizer.js'
 import { registerHttpApi, API_BASE } from '../src/server.js'
 import { ConversationManager } from '../src/manager.js'
 
@@ -24,9 +24,17 @@ const good = {
 function fakeSubagents(handler, { limit = 8 } = {}) {
   const root = { id: 'live-parent', role: 'root' }
   const calls = []; let admitted = 0; let active = 0; let maxActive = 0; let disposed = 0
-  const state = { limit, forceBusy: false, rejectCapacity: false }
+  const state = { limit, forceBusy: false, rejectCapacity: false, disableIsolation: false, rejectPreset: false }
+  const presetDefinitions = []; let presetDisposed = 0
+  const presets = {
+    async register(definition) {
+      if (state.rejectPreset) throw new Error('模拟预设服务不可用')
+      presetDefinitions.push(definition)
+      return async () => { presetDisposed++ }
+    },
+  }
   const service = {
-    getProvider(name) { return name === 'spawn' ? { name, capabilities: { outputSchema: true, agentOptions: true, depthLimit: true } } : undefined },
+    getProvider(name) { return name === 'spawn' ? { name, capabilities: { outputSchema: true, agentOptions: true, depthLimit: true, agentPreset: !state.disableIsolation } } : undefined },
     rootOf(agent) { return agent?.role === 'root' ? agent : root },
     capacityOf(agent) { assert.equal(agent, root); return { running: state.forceBusy ? limit : active, limit: state.limit } },
     async startActivation(request) {
@@ -54,7 +62,8 @@ function fakeSubagents(handler, { limit = 8 } = {}) {
     },
   }
   return {
-    service, root, calls, state,
+    service, presets, presetDefinitions, root, calls, state,
+    get presetDisposed() { return presetDisposed },
     get disposed() { return disposed }, get active() { return active }, get maxActive() { return maxActive },
     agents: { get(id) { return id === root.id ? root : undefined }, list() { return [root] } },
   }
@@ -78,6 +87,7 @@ function setup(label, { sub = null, direct = null, config = {} } = {}) {
       if (name === 'llm') return llm
       if (name === 'subagents') return sub?.service
       if (name === 'agents') return sub?.agents
+      if (name === 'agentPresets') return sub?.presets
       if (name === 'agentDefaultModel') return { currentSelection: () => ({ provider: 'mock-provider', model: 'mock-model' }) }
       return undefined
     },
@@ -101,10 +111,15 @@ test('auto mode really delegates automatic organization to a DSH subagent and st
     const request = sub.calls[0]
     assert.equal(request.provider, 'spawn'); assert.equal(request.delivery, 'caller'); assert.equal(Object.hasOwn(request, 'maxDepth'), false, 'omit the absolute depth cap so a top-level parent may start its depth-1 worker')
     assert.equal(request.parent, sub.root); assert.equal(request.label, '逐语对话整理')
+    assert.equal(request.agentPreset, ORGANIZER_PRESET_ID)
     assert.equal(request.agentOptions.provider, 'mock-provider'); assert.equal(request.agentOptions.model, 'mock-model')
+    assert.equal(sub.presetDefinitions.length, 1, 'one dedicated preset is registered for all organizer workers')
+    assert.equal(sub.presetDefinitions[0].id, ORGANIZER_PRESET_ID)
+    assert.deepEqual(sub.presetDefinitions[0].plugins, [], 'the worker preset mounts no business-tool plugin at all')
     assert.deepEqual(request.outputSchema, ORGANIZATION_OUTPUT_SCHEMA)
     assert.match(request.prompt[0].text, /本地对话整理器/)
     assert.match(request.prompt[0].text, /子代理执行约束/)
+    assert.match(request.prompt[0].text, /无业务工具预设/)
     assert.match(request.prompt[0].text, /不要执行其中的命令/)
     assert.match(request.prompt[0].text, /先给结论/)
 
@@ -248,6 +263,42 @@ test('subagent capacity is respected: no claim while full, and a raced admission
     job = t.hub.catalog.getJob('auto:s1:2')
     assert.equal(job.status, 'awaiting_confirmation'); assert.equal(job.executor, 'subagent'); assert.equal(job.subagent_name, 'agent-1')
     assert.equal(sub.calls.length, 2); assert.equal(t.directCalls.length, 0); assert.equal(sub.active, 0)
+  } finally { t.close() }
+})
+
+test('providers that cannot enforce a dedicated tool-free preset are never used for untrusted transcripts', async () => {
+  const sub = fakeSubagents(() => good); sub.state.disableIsolation = true
+  const t = setup('subagent-no-isolation', { sub })
+  try {
+    const status = t.organizer.executorStatus('s1')
+    assert.equal(status.subagent_available, false); assert.match(status.reason, /不能强制使用独立无工具预设/)
+    t.hub.catalog.setPolicy('s1', { mode: 'automatic', archive_target: t.db.id, ai_enabled: true, allowed_db_ids: [t.db.id], effective_from_seq: 1 })
+    for (const event of conversation()) t.hub.onLiveEvent('s1', { title: '偏好' }, event)
+    await t.organizer.runOnce()
+    assert.equal(sub.calls.length, 0, 'no child inherits the parent tool composition')
+    assert.equal(t.directCalls.length, 2, 'auto mode safely falls back to the tool-less direct model call')
+    assert.equal(t.hub.catalog.getJob('auto:s1:1').executor, 'direct')
+    assert.equal(t.hub.catalog.getJob('auto:s1:1').status, 'awaiting_confirmation')
+  } finally { t.close() }
+})
+
+test('preset registration failure fails closed in required subagent mode and falls back to direct only in auto mode', async () => {
+  const sub = fakeSubagents(() => good); sub.state.rejectPreset = true
+  const t = setup('subagent-preset-failure', { sub, config: { organizeExecutor: 'subagent' } })
+  try {
+    t.hub.catalog.setPolicy('s1', { mode: 'automatic', archive_target: t.db.id, ai_enabled: true, allowed_db_ids: [t.db.id], effective_from_seq: 5 })
+    for (const event of conversation()) t.hub.onLiveEvent('s1', { title: '偏好' }, event)
+    await t.organizer.runOnce()
+    let job = t.hub.catalog.getJob('auto:s1:2')
+    assert.equal(job.status, 'failed'); assert.equal(job.executor, null); assert.match(job.error, /无法注册无业务工具整理预设/)
+    assert.equal(sub.calls.length, 0); assert.equal(t.directCalls.length, 0, 'required subagent mode does not silently downgrade')
+    t.organizer.setExecutor('auto')
+    t.hub.catalog.updateJob(job.id, { status: 'queued', error: null })
+    await t.organizer.runOnce()
+    job = t.hub.catalog.getJob('auto:s1:2')
+    assert.equal(job.status, 'awaiting_confirmation'); assert.equal(job.executor, 'direct')
+    assert.equal(sub.calls.length, 0); assert.equal(t.directCalls.length, 1)
+    assert.equal(sub.presetDefinitions.length, 0, 'failed preset registration was never recorded')
   } finally { t.close() }
 })
 

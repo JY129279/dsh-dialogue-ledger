@@ -1,6 +1,7 @@
 import { createHash, randomBytes } from 'node:crypto'
-import { copyFileSync, existsSync, lstatSync, mkdirSync, readFileSync, renameSync, rmSync, unlinkSync } from 'node:fs'
+import { copyFileSync, existsSync, lstatSync, mkdirSync, readFileSync, renameSync, rmSync, unlinkSync, writeFileSync } from 'node:fs'
 import { dirname, isAbsolute, join, relative, resolve } from 'node:path'
+import { DatabaseSync } from 'node:sqlite'
 import { LedgerCatalog, LedgerError } from './catalog.js'
 import { LedgerStore, ROUND_LAYERS, ENTRY_KINDS } from './store.js'
 
@@ -150,6 +151,73 @@ export class LedgerHub {
     return this.catalog.getDatabase(db.id)
   }
 
+  /**
+   * Produce a portable, consistent SQLite file for long-term safekeeping.
+   * Unlike a rollback baseline this is not catalog-bound, not auto-deleted and
+   * contains no paths or credentials; it can be stored on another disk/device.
+   */
+  exportDatabase(ref) {
+    const db = this.catalog.getDatabase(ref)
+    if (!db) throw new LedgerError('DATABASE_NOT_FOUND', '找不到要导出的数据库', 404)
+    mkdirSync(this.backupsDir, { recursive: true })
+    const tmp = join(this.backupsDir, `.portable-export-${db.id}-${randomBytes(6).toString('hex')}.tmp.sqlite3`)
+    try {
+      this.store(db.id).backupTo(tmp)
+      const data = readFileSync(tmp)
+      const stamp = new Date().toISOString().replace(/[-:]/g, '').replace(/\.\d+Z$/, 'Z')
+      return {
+        ok: true, database: { id: db.id, code: db.code, name: db.name }, filename: `${safeFile(db.name)}-${stamp}.sqlite3`,
+        bytes: data.length, sha256: createHash('sha256').update(data).digest('hex'), exported_at: now(), format: 'sqlite3', base64: data.toString('base64'),
+      }
+    } finally { try { unlinkSync(tmp) } catch {} }
+  }
+
+  /**
+   * Restore a portable export as a NEW independent database. Existing databases
+   * are never overwritten. The uploaded bytes must be a complete SQLite file
+   * passing integrity_check with the raw archive tables, and a supplied digest
+   * must match before anything is registered.
+   */
+  importDatabase({ name = '', base64 = '', sha256: expected = '' } = {}) {
+    if (typeof base64 !== 'string' || !base64.trim()) throw new LedgerError('MISSING_PACKAGE', '请选择逐语导出的 SQLite 文件')
+    const clean = base64.trim().replace(/^data:[^,]*,/, '')
+    if (clean.length % 4 !== 0 || !/^[A-Za-z0-9+/]+={0,2}$/.test(clean)) throw new LedgerError('BAD_PACKAGE', '导入内容不是有效的 Base64 SQLite 包')
+    const data = Buffer.from(clean, 'base64')
+    const maxBytes = 128 * 1024 * 1024
+    if (data.length < 100 || data.length > maxBytes) throw new LedgerError('PACKAGE_TOO_LARGE', '导入的 SQLite 文件须在 100 字节到 128 MiB 之间', 413)
+    if (data.subarray(0, 16).toString('latin1') !== 'SQLite format 3\u0000') throw new LedgerError('BAD_PACKAGE', '导入文件不是有效的 SQLite 3 数据库')
+    const digest = createHash('sha256').update(data).digest('hex')
+    if (expected && String(expected).toLowerCase() !== digest) throw new LedgerError('EXPORT_CHECKSUM_MISMATCH', '导入文件的 SHA-256 与导出时不一致，拒绝导入')
+    const rawId = `db_${randomBytes(5).toString('hex')}`
+    const target = join(this.databasesDir, `imported-${rawId.slice(3)}.sqlite3`)
+    mkdirSync(this.databasesDir, { recursive: true })
+    let checkDb = null
+    try {
+      writeFileSync(target, data, { flag: 'wx' })
+      try {
+        // Validate a private, not-yet-registered copy. Opening a random SQLite
+        // file through LedgerStore would create missing tables; this probe is
+        // read-only and requires the real archive schema to already exist.
+        checkDb = new DatabaseSync(target, { readOnly: true })
+        const integrity = checkDb.prepare('PRAGMA integrity_check').all().map((r) => Object.values(r)[0])
+        if (integrity.length !== 1 || integrity[0] !== 'ok') throw new Error('integrity_check 未通过')
+        const tables = new Set(checkDb.prepare("SELECT name FROM sqlite_master WHERE type='table'").all().map((r) => r.name))
+        for (const required of ['rounds', 'raw_events', 'round_entries', 'messages']) if (!tables.has(required)) throw new Error(`缺少逐语数据表 ${required}`)
+      } catch (error) {
+        throw new LedgerError('INVALID_DATABASE_EXPORT', `导入文件未通过完整性校验：${error.message}`)
+      } finally { try { checkDb?.close() } catch {} }
+      const importedName = one(name, 160) || `导入的数据库-${rawId.slice(3, 9)}`
+      const db = this.catalog.registerDatabase({ id: rawId, name: importedName, description: `从可携带 SQLite 导出恢复的独立数据库（导出文件 SHA-256：${digest.slice(0, 16)}…）`, path: target, folderId: null, keywords: ['导入', '恢复'] })
+      this.#closeStore(db.id); const store = this.store(db.id); this.catalog.touchDatabase(db.id)
+      return { ok: true, database: this.databaseView(db), restored_sha256: digest, rounds: store.db.prepare('SELECT COUNT(*) AS n FROM rounds').get().n }
+    } catch (e) {
+      try { unlinkSync(target) } catch {}
+      try { if (this.catalog.getDatabase(rawId)) this.catalog.removeDatabase(rawId) } catch {}
+      if (e instanceof LedgerError) { if (e.code === 'INVALID_DATABASE_EXPORT') { try { unlinkSync(target) } catch {} }; throw e }
+      throw new LedgerError('IMPORT_FAILED', `导入恢复失败：${e.message}`, 400)
+    }
+  }
+
   databaseView(db) {
     let stats = null; let error = null
     try {
@@ -200,7 +268,7 @@ export class LedgerHub {
         '按需调用 ledger_browse(code)：不带 code 读总目录；目录暗号返回下级目录和数据库；数据库暗号返回该库的轻量轮次卡片。',
         '目录找不到时再用 ledger_search(query, code?) 关键词兜底。',
         '先读卡片摘要；需要时用 ledger_read(round_id, layers) 自选 summary / core / body / reasoning / tools_summary / tools / raw，只取必要层以节省 token。',
-        '默认只读。整理或修改须调用 ledger_organize / ledger_write 生成变更预览；非信任模式等待用户在弹窗确认；信任模式也先确保整库恢复点可用再写入。',
+        '默认只读。整理或修改须调用 ledger_organize / ledger_write 生成变更预览；非信任模式等待用户在弹窗确认；信任模式也先确保整库批量回滚基线可用再写入。基线是同盘临时快照，不是长期备份。',
         '用户手动选取的保存请求用 ledger_requests 查看，再 ledger_archive_request 原样归档；归档后逐轮整理并标注关键词。',
       ],
       roots, unfiled_databases: unfiled, allowed_database_codes: allowed.map((d) => d.code),
@@ -320,6 +388,7 @@ export class LedgerHub {
       if (result.raw_inserted || result.inserted) {
         const rounds = this.store(db.id).db.prepare('SELECT COUNT(*) AS n FROM rounds WHERE session_id = ?').get(sessionId).n
         this.catalog.markArchived(sessionId, db.id, event.seq, now(), rounds)
+        this.recordTurnCoverage(sessionId, db.id, result.turn_no, 'live-auto')
       }
       return result
     } catch (e) { console.error(`[dialogue-ledger] 自动归档失败：${e.message}`); return { error: e.message } }
@@ -327,6 +396,35 @@ export class LedgerHub {
 
   createSaveRequest(sessionId, input) { return this.catalog.createSaveRequest(sessionId, input) }
   listRequests(sessionId, opts = {}) { return this.catalog.listSaveRequests({ sessionId, ...opts }) }
+
+  /** Record proofs only after recomputing them from the raw rows actually present in the target DB. */
+  recordTurnCoverage(sessionId, databaseId, turnNo, origin) {
+    const store = this.store(databaseId)
+    const proof = store.archiveCoverageForTurn(sessionId, Number(turnNo))
+    if (!proof) return null
+    this.catalog.recordArchiveCoverage(sessionId, databaseId, proof, origin)
+    return proof
+  }
+
+  /**
+   * Verify every manifest row against both the source log proof and a fresh
+   * hash of the stored raw events. Only exact (turn, seq range, count, digest)
+   * matches count as coverage; a missing DB, missing row or edited content does not.
+   */
+  verifyArchiveCoverage(sessionId, sourceTurns) {
+    const verified = new Set(); let manifestRows = 0; let invalidRows = 0; let tampered = 0
+    const wanted = new Map((sourceTurns ?? []).map((t) => [t.turn_no, t]))
+    for (const row of this.catalog.listArchiveCoverage(sessionId)) {
+      manifestRows++
+      const source = wanted.get(row.turn_no)
+      if (!source || source.start_seq !== row.start_seq || source.end_seq !== row.end_seq || source.event_count !== row.event_count || source.digest !== row.digest) { invalidRows++; continue }
+      let proof
+      try { proof = this.store(row.database_id).archiveCoverageForTurn(sessionId, row.turn_no) } catch { tampered++; continue }
+      if (!proof || proof.start_seq !== row.start_seq || proof.end_seq !== row.end_seq || proof.event_count !== row.event_count || proof.digest !== row.digest || proof.digest !== source.digest) { tampered++; continue }
+      verified.add(row.turn_no)
+    }
+    return { verified, manifest_rows: manifestRows, invalid_rows: invalidRows, tampered }
+  }
 
   /**
    * User-triggered AI curation first puts the selected native conversation's
@@ -354,6 +452,7 @@ export class LedgerHub {
     for (const t of wanted) { const row = store.db.prepare('SELECT id FROM rounds WHERE session_id=? AND turn_no=?').get(sessionId, t); if (row) roundIds.push(row.id) }
     if (!roundIds.length) throw new Error('该会话没有形成可整理的轮次')
     this.catalog.markArchived(sessionId, db.id, maxSeq, now(), roundIds.length)
+    for (const turnNo of wanted) this.recordTurnCoverage(sessionId, db.id, turnNo, 'curation')
     return { inserted_events: inserted, total_rounds: roundIds.length, round_ids: roundIds }
   }
 
@@ -387,6 +486,8 @@ export class LedgerHub {
       for (const t of wantedTurns) { const row = store.db.prepare('SELECT id FROM rounds WHERE session_id = ? AND turn_no = ?').get(sessionId, t); if (row) roundIds.push(row.id) }
       if (!roundIds.length) throw new Error('选中轮次没有形成可用的对话记录')
       this.catalog.markArchived(sessionId, db.id, maxSeq, now(), roundIds.length)
+      // Publish only proofs derived from the exact rows now committed to the content DB.
+      for (const t of wantedTurns) this.recordTurnCoverage(sessionId, db.id, t, 'manual')
       const updated = this.catalog.updateSaveRequest(request.id, { status: 'archived', error: '' })
       const cards = roundIds.map((rid) => ({ ...store.listRounds({ limit: 500 }).find((x) => x.id === rid), database_code: db.code })).filter((x) => x.id)
       return { ok: true, request: updated, database: { code: db.code, name: db.name }, inserted_events: inserted, rounds: cards, label: this.catalog.archiveState(sessionId).label, next: '原文与完整过程已归档。请逐轮决定是否整理：对每一轮调用 ledger_organize，填入摘要、关键词、核心结论与原子条目；写入按确认/信任规则执行。' }
@@ -472,7 +573,7 @@ export class LedgerHub {
     const policy = this.catalog.getPolicy(sessionId)
     if (policy.trust_mode && !deferApply) {
       const applied = this.applyOperation(op.id, { trusted: true })
-      return { ok: true, applied: applied.status === 'applied', trusted_mode: true, operation: applied, message: applied.status === 'applied' ? '信任模式：已受整库备份保护并写入。' : `写入失败：${applied.error}` }
+      return { ok: true, applied: applied.status === 'applied', trusted_mode: true, operation: applied, message: applied.status === 'applied' ? '信任模式：已在批量回滚基线保障下写入（同盘临时快照，不是长期备份）。' : `写入失败：${applied.error}` }
     }
     return { ok: true, applied: false, requires_confirmation: true, trusted_mode: false, operation: op, message: '变更尚未写入。已生成逐项前后预览；必须由用户在弹窗中确认（可同时决定是否开启本对话信任模式）。' }
   }
