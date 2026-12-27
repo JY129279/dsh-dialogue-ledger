@@ -89,6 +89,7 @@ export class LedgerCatalog {
         turn_no INTEGER, round_id TEXT, request_id TEXT,
         source TEXT NOT NULL CHECK (source IN ('auto','manual_archive','manual_round')),
         status TEXT NOT NULL DEFAULT 'queued', operation_id TEXT, error TEXT,
+        executor TEXT, subagent_id TEXT, subagent_name TEXT,
         attempts INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL
       );
       CREATE INDEX IF NOT EXISTS idx_organizer_jobs_status ON organizer_jobs(status, created_at);
@@ -102,6 +103,7 @@ export class LedgerCatalog {
         goal TEXT NOT NULL DEFAULT '',
         status TEXT NOT NULL DEFAULT 'queued' CHECK (status IN ('queued','screening','organizing','awaiting_confirmation','applied','completed','partial','rejected','cancelled','failed')),
         total_rounds INTEGER NOT NULL DEFAULT 0, screened_at INTEGER, error TEXT,
+        executor TEXT, subagent_id TEXT, subagent_name TEXT,
         created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL
       );
       CREATE INDEX IF NOT EXISTS idx_curation_runs_status ON curation_runs(status, created_at);
@@ -113,11 +115,20 @@ export class LedgerCatalog {
         reason TEXT NOT NULL DEFAULT '', title TEXT NOT NULL DEFAULT '',
         status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending','queued','running','awaiting_confirmation','applied','rejected','cancelled','failed','skipped')),
         operation_id TEXT, error TEXT, attempts INTEGER NOT NULL DEFAULT 0,
+        executor TEXT, subagent_id TEXT, subagent_name TEXT,
         created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, UNIQUE(run_id, turn_no)
       );
       CREATE INDEX IF NOT EXISTS idx_curation_items_run ON curation_items(run_id, turn_no);
       CREATE INDEX IF NOT EXISTS idx_curation_items_status ON curation_items(status, created_at);
     `)
+    // Additive migration for catalogs created before subagent execution was
+    // introduced. Existing rows keep NULL executor and behave as before.
+    for (const table of ['organizer_jobs', 'curation_runs', 'curation_items']) {
+      const columns = new Set(this.db.prepare(`PRAGMA table_info(${table})`).all().map((col) => col.name))
+      for (const column of ['executor', 'subagent_id', 'subagent_name']) {
+        if (!columns.has(column)) this.db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} TEXT`)
+      }
+    }
   }
 
   close() { try { this.db.close() } catch {} }
@@ -408,7 +419,7 @@ export class LedgerCatalog {
   }
   updateJob(id, patch = {}) {
     const current = this.getJob(id); if (!current) return null
-    const columns = { turn_no: 'turn_no', round_id: 'round_id', request_id: 'request_id', status: 'status', operation_id: 'operation_id', error: 'error', attempts: 'attempts' }
+    const columns = { turn_no: 'turn_no', round_id: 'round_id', request_id: 'request_id', status: 'status', operation_id: 'operation_id', error: 'error', attempts: 'attempts', executor: 'executor', subagent_id: 'subagent_id', subagent_name: 'subagent_name' }
     const sets = []; const params = []
     for (const [key, col] of Object.entries(columns)) if (Object.hasOwn(patch, key)) { sets.push(`${col} = ?`); params.push(patch[key] ?? null) }
     if (!sets.length) return current
@@ -416,7 +427,7 @@ export class LedgerCatalog {
     this.db.prepare(`UPDATE organizer_jobs SET ${sets.join(', ')} WHERE id = ?`).run(...params)
     return this.getJob(id)
   }
-  requeueInterruptedJobs() { return this.db.prepare("UPDATE organizer_jobs SET status = 'queued', error = NULL, updated_at = ? WHERE status = 'running'").run(now()).changes }
+  requeueInterruptedJobs() { return this.db.prepare("UPDATE organizer_jobs SET status = 'queued', error = NULL, executor = NULL, subagent_id = NULL, subagent_name = NULL, updated_at = ? WHERE status = 'running'").run(now()).changes }
 
   // ── AI screening / curated ingestion ──────────────────────────────────────
   createCurationRun({ sessionId, databaseId, title = '', goal = '' }) {
@@ -452,7 +463,9 @@ export class LedgerCatalog {
     const screenedAt = patch.screened_at === undefined ? current.screened_at : patch.screened_at
     const error = patch.error === undefined ? current.error : (patch.error == null ? null : String(patch.error).slice(0, 2000))
     const title = patch.session_title === undefined ? current.session_title : clean(patch.session_title, 240)
-    this.db.prepare('UPDATE curation_runs SET session_title=?, status=?, total_rounds=?, screened_at=?, error=?, updated_at=? WHERE id=?').run(title, status, total, screenedAt, error, now(), current.id)
+    const value = (key) => patch[key] === undefined ? current[key] : patch[key]
+    this.db.prepare('UPDATE curation_runs SET session_title=?, status=?, total_rounds=?, screened_at=?, error=?, executor=?, subagent_id=?, subagent_name=?, updated_at=? WHERE id=?')
+      .run(title, status, total, screenedAt, error, value('executor'), value('subagent_id'), value('subagent_name'), now(), current.id)
     return this.getCurationRun(current.id)
   }
   listCurationItems(runId) {
@@ -472,13 +485,13 @@ export class LedgerCatalog {
     const decision = patch.decision ?? current.decision; const status = patch.status ?? current.status
     if (!decisions.includes(decision) || !statuses.includes(status)) throw new LedgerError('BAD_STATUS', '无效的筛选条目状态')
     const value = (key, fallback) => patch[key] === undefined ? current[key] : patch[key]
-    this.db.prepare('UPDATE curation_items SET round_id=?, decision=?, reason=?, title=?, status=?, operation_id=?, error=?, attempts=?, updated_at=? WHERE id=?')
-      .run(value('round_id', current.round_id), decision, clean(String(value('reason', current.reason) ?? ''), 1000), clean(String(value('title', current.title) ?? ''), 240), status, value('operation_id', current.operation_id), patch.error === undefined ? current.error : (patch.error == null ? null : String(patch.error).slice(0, 2000)), patch.attempts === undefined ? current.attempts : Number(patch.attempts), now(), current.id)
+    this.db.prepare('UPDATE curation_items SET round_id=?, decision=?, reason=?, title=?, status=?, operation_id=?, error=?, attempts=?, executor=?, subagent_id=?, subagent_name=?, updated_at=? WHERE id=?')
+      .run(value('round_id', current.round_id), decision, clean(String(value('reason', current.reason) ?? ''), 1000), clean(String(value('title', current.title) ?? ''), 240), status, value('operation_id', current.operation_id), patch.error === undefined ? current.error : (patch.error == null ? null : String(patch.error).slice(0, 2000)), patch.attempts === undefined ? current.attempts : Number(patch.attempts), value('executor'), value('subagent_id'), value('subagent_name'), now(), current.id)
     return this.db.prepare('SELECT * FROM curation_items WHERE id=?').get(current.id)
   }
   requeueInterruptedCurations() {
     const t = now()
-    this.db.prepare("UPDATE curation_items SET status='queued', error=NULL, updated_at=? WHERE status='running' AND decision='keep'").run(t)
-    return this.db.prepare("UPDATE curation_runs SET status='queued', error=NULL, updated_at=? WHERE status='screening'").run(t).changes
+    this.db.prepare("UPDATE curation_items SET status='queued', error=NULL, executor=NULL, subagent_id=NULL, subagent_name=NULL, updated_at=? WHERE status='running' AND decision='keep'").run(t)
+    return this.db.prepare("UPDATE curation_runs SET status='queued', error=NULL, executor=NULL, subagent_id=NULL, subagent_name=NULL, updated_at=? WHERE status='screening'").run(t).changes
   }
 }

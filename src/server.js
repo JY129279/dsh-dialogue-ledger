@@ -35,7 +35,7 @@ function layersFrom(v, fallback = ['summary', 'core', 'body']) {
 }
 
 /** Authenticated same-origin DSH Host API for the browser half and its HTTP tests. */
-export function registerHttpApi(ctx, hub, manager, version = '2.2.1', organizer = null) {
+export function registerHttpApi(ctx, hub, manager, version = '2.3.0', organizer = null) {
   const connection = ctx.get?.('connection') ?? ctx.connection
   if (!connection?.fetch || typeof connection.fetch.register !== 'function') {
     console.warn('[dialogue-ledger] Host fetch API unavailable; UI routes were not registered')
@@ -76,7 +76,7 @@ export function registerHttpApi(ctx, hub, manager, version = '2.2.1', organizer 
         const sid = need(query(req).get('session_id'), 'session_id')
         let rounds = []; let error = null
         try { const snap = await readHostSessionForUi(ctx, sid); rounds = summarizeEvents(snap.events) } catch (e) { error = e.message }
-        return json({ ok: true, session_id: sid, policy: hub.catalog.getPolicy(sid), archive: hub.catalog.archiveState(sid), note: hub.catalog.noteText(sid), rounds, jobs: hub.catalog.listJobs({ sessionId: sid, limit: 100 }), organizer: organizer ? { active: !organizer.stopped, model_running: Boolean(organizer.abort), active_requests: organizer.active_requests ?? 0, concurrency: organizer.concurrency ?? 1 } : null, error })
+        return json({ ok: true, session_id: sid, policy: hub.catalog.getPolicy(sid), archive: hub.catalog.archiveState(sid), note: hub.catalog.noteText(sid), rounds, jobs: hub.catalog.listJobs({ sessionId: sid, limit: 100 }), organizer: organizer ? { active: !organizer.stopped, model_running: Boolean(organizer.abort), active_requests: organizer.active_requests ?? 0, concurrency: organizer.concurrency ?? 1, executor: organizer.executorStatus(sid) } : null, error })
       })
       route('/policy', ['POST'], async (req) => {
         const b = await body(req); const sid = need(b.session_id, 'session_id'); const old = hub.catalog.getPolicy(sid)
@@ -110,14 +110,14 @@ export function registerHttpApi(ctx, hub, manager, version = '2.2.1', organizer 
           if (!r || !['failed', 'pending', 'validating'].includes(r.status)) throw new LedgerError('REQUEST_NOT_RETRYABLE', '该存档请求已不在可重试状态', 409)
           hub.catalog.updateSaveRequest(r.id, { status: 'pending', error: '' })
         }
-        const updated = hub.catalog.updateJob(job.id, { status: 'queued', error: null })
+        const updated = hub.catalog.updateJob(job.id, { status: 'queued', error: null, executor: null, subagent_id: null, subagent_name: null })
         organizer?.kick(); return json({ ok: true, job: updated })
       })
       route('/curation', ['GET', 'POST'], async (req) => {
         if (req.method === 'GET') {
           organizer?.reconcileCuration?.()
           const q = query(req)
-          return json({ ok: true, runs: hub.catalog.listCurationRuns({ sessionId: q.get('session_id') || null, databaseId: q.get('database_id') || null, limit: int(q.get('limit'), 50) }), concurrency: organizer?.concurrency ?? 1, max_kept_rounds: organizer?.maxKeptRounds ?? 24 })
+          return json({ ok: true, runs: hub.catalog.listCurationRuns({ sessionId: q.get('session_id') || null, databaseId: q.get('database_id') || null, limit: int(q.get('limit'), 50) }), concurrency: organizer?.concurrency ?? 1, max_kept_rounds: organizer?.maxKeptRounds ?? 24, executor: organizer?.executorStatus?.() ?? null })
         }
         const b = await body(req)
         const databaseId = need(b.database_id, 'database_id'); const db = hub.catalog.getDatabase(databaseId)
@@ -133,7 +133,16 @@ export function registerHttpApi(ctx, hub, manager, version = '2.2.1', organizer 
         const titles = b.titles && typeof b.titles === 'object' && !Array.isArray(b.titles) ? b.titles : {}
         const runs = ids.map((id) => hub.catalog.createCurationRun({ sessionId: id, databaseId: db.id, title: typeof titles[id] === 'string' ? titles[id] : '', goal: typeof b.goal === 'string' ? b.goal : '' }))
         organizer?.kick()
-        return json({ ok: true, runs, message: `已把 ${runs.length} 个对话交给 AI 并行筛选（最多同时 ${organizer?.concurrency ?? 1} 个模型任务）。先把所选对话原文安全归档，再由 AI 选择值得留存的轮次并逐轮整理；不会仅凭“已归档”就全部写入知识。` })
+        const executor = organizer?.executorStatus?.()
+        const worker = executor?.effective === 'subagent' ? '独立子代理' : '当前主模型'
+        return json({ ok: true, runs, message: `已把 ${runs.length} 个对话交给${worker}并行筛选（最多同时 ${organizer?.concurrency ?? 1} 个任务）。先把所选对话原文安全归档，再由 AI 选择值得留存的轮次并逐轮整理；不会仅凭“已归档”就全部写入知识。` })
+      })
+      route('/organizer/config', ['POST'], async (req) => {
+        if (!organizer) throw new LedgerError('ORGANIZER_UNAVAILABLE', '后台 AI 整理器未启用', 503)
+        const b = await body(req)
+        const executor = organizer.setExecutor(b.executor)
+        const mode = executor.setting === 'auto' ? '自动选择（子代理可用时优先使用子代理）' : executor.setting === 'subagent' ? '子代理（必须使用）' : '主模型直连'
+        return json({ ok: true, executor, message: `整理执行方式已设为：${mode}。${executor.setting === 'subagent' && !executor.subagent_available ? ` 当前子代理不可用：${executor.reason}。新任务会等待你打开可用对话或切换执行方式。` : executor.effective === 'subagent' ? ' 新开始的筛选和整理任务会由独立子代理完成；已经在运行的任务不变。' : ' 新开始的任务由主模型直接完成。'}` })
       })
       route('/curation/cancel', ['POST'], async (req) => {
         const b = await body(req); if (!organizer) throw new LedgerError('ORGANIZER_UNAVAILABLE', '后台 AI 整理器未启用', 503)

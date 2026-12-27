@@ -6,10 +6,10 @@
 2. **控制面** `src/catalog.js`：`catalog.sqlite3`。虚拟目录是纯数据关系；数据库路径独立；会话策略与可访问范围默认拒绝。
 3. **内容库** `src/store.js`：每个数据库独立 SQLite。`raw_events` 是原文权威，`rounds` 是可重建的索引投影，`round_entries` 是整理结果。旧 v1 表保留兼容。
 4. **编排** `src/hub.js`：调用文档、目录暗号、逐层读取、手动保存请求、入档进度、变更预览、信任备份、操作应用、恢复，以及写入备份的 24 小时保留期、自动清理和手动删除。
-5. **后台整理** `src/organizer.js`：有界并行调度器。消费 `organizer_jobs`（自动/手动逐轮整理）、`curation_runs`（整段对话筛选）和 `curation_items`（筛选选中的逐轮整理）三种持久任务。实时原文落库后，在完整回合结束时用有界输入调用当前会话模型，校验结构化 JSON，再走同一个 `proposeOrganize` 写入闸门。手动标记的请求也由后台先归档原文，再为所选每轮排整理任务，不依赖当前对话下一次调用工具。
+5. **后台整理** `src/organizer.js`：有界并行调度器。消费 `organizer_jobs`（自动/手动逐轮整理）、`curation_runs`（整段对话筛选）和 `curation_items`（筛选选中的逐轮整理）三种持久任务。实时原文落库后，在完整回合结束时用有界输入调用主模型直连或真实 DSH 子代理，校验结构化结果，再走同一个 `proposeOrganize` 写入闸门。手动标记的请求也由后台先归档原文，再为所选每轮排整理任务，不依赖当前对话下一次调用工具。
 6. **AI 外观** `src/tools.js`：9 个工具只接受当前 agent 的 sessionId，所有范围判定在 hub/catalog，不信任模型传入的其他会话。
 7. **浏览器半** `client.js`：原生 `window.__ModuleLoader__.load`、React 来自宿主；注册 conversation.view、sidebar.footer.action、sidebar.workspaces.session.row.action。不使用 iframe、不读取别的插件 DOM。界面把协议枚举译成中文，内部字段名只作为悬停提示。
-8. **同源接口** `src/server.js`：`/api/dialogue-ledger/*`，只由插件客户端与验证调用。没有独立开放端口。`/session` 返回后台任务状态，`/organizer/retry` 重排失败或取消任务。
+8. **同源接口** `src/server.js`：`/api/dialogue-ledger/*`，只由插件客户端与验证调用。没有独立开放端口。`/session` 与 `/curation` 返回后台任务状态及当前整理执行者，`/organizer/retry` 重排失败或取消任务，`/organizer/config` 持久化全局执行偏好。
 9. **会话管理** `src/manager.js`：风险判定 + vendored prune 的文件系统删除/工作区操作；`createEmbeddedRuntime` 绑定同一副本的压缩/解压、会话包、自动压缩、来源盘点、桌面重启和 agent 生命周期跟踪。
 
 ## 写入安全边界
@@ -28,9 +28,12 @@
 ## 并行调度与 AI 选取入库
 
 - 工作槽默认 3、可配置 1–8；领取任务/更新状态是事件循环上的同步短操作，模型流是异步 I/O。每个任务独立 `AbortController`，停止时统一中止并把中断行重新排队。筛选完成的同一轮询会立即补槽运行其生成的逐轮整理任务，不需要重新发请求。
+- 2.3.0 的执行路由只决定由谁产出候选整理结果：`auto` 在 DSH `subagents` 服务、`spawn` 提供器和存活主代理都可用时选真实子代理，否则回退原来的直接模型调用；`subagent` 要求必须有真实子代理；`direct` 不创建子代理。设置存 `settings.organizer_executor`，任务进行中不改写已选方式，新任务读取最新设置。
+- 子代理通过 `ctx.subagents.startActivation({ provider:'spawn', parent, prompt, signal, delivery:'caller', maxDepth:0, agentOptions, outputSchema })` 启动。`parent` 优先取任务来源会话的存活根代理，否则取任一存活 DSH 根代理；任务输入只有整理器生成的紧凑投影和明确的数据隔离约束，不附父对话历史。`delivery:'caller'` 让逐语自行等待并释放，不向父对话投递完成消息。支持的提供器用 `ORGANIZATION_OUTPUT_SCHEMA` / `SCREENING_OUTPUT_SCHEMA` 结构化返回，否则解析最终文本；应用侧归一化与校验从不省略。每次运行无论成功、失败、超时、取消或宿主卸载都调用 `dispose()` 释放子代理槽。
+- `capacityOf(parent)` 在领取前探测 DSH 子代理树实时容量；若在领取与 `startActivation` 准入之间被其他成员占满，`ACTIVATION_LIMIT_REACHED` 转为等待下一轮询，相关任务回到 queued、不标失败、不计有效尝试。`organizer_jobs` 与 `curation_runs/items` 增补 `executor / subagent_id / subagent_name` 便于界面和重试追溯。旧控制面读取 `PRAGMA table_info` 后只增列，不重写旧行。
 - 用户在管理面板勾选对话和目标库是一次显式策展授权：插件先读取原生会话并把真实用户轮次原文幂等归档，再由模型根据紧凑目录返回 `decisions[{turn_no,keep,title,reason}]`。只接受实际候选轮次整数；缺失决定按跳过，保留数量有上限，已有卡片的轮次不送模型。
 - 筛选不是写入知识：`curation_items` 记录保留/跳过与理由。保留项调用独立整理输入，校验后由 `hub.proposeOrganize(..., { curationRunId })` 创建同一 `operations` 预览；活动任务的来源会话与目标库被固定，越过常规 `ai_enabled` 的只是这次用户明确发起的读取，不授予持续读取或直接 SQL。非信任停在确认；信任模式仍由 `applyOperation` 强制备份后写入。
-- 新表仅通过 `CREATE TABLE IF NOT EXISTS` 增补，存量控制面无损迁移。已应用项不会因重试重复写入；失败/被拒项重试只清除其旧预览并重新排队。取消中止活跃请求、拒绝仍待确认的预览，已应用事务与原始归档不回滚。
+- 新表仅通过 `CREATE TABLE IF NOT EXISTS` 增补，2.3.0 的执行者列通过受控 `ALTER TABLE … ADD COLUMN` 追加，存量控制面无损迁移。已应用项不会因重试重复写入；失败/被拒项重试只清除其旧预览并重新排队。取消中止活跃请求（含子代理的 AbortSignal）、拒绝仍待确认的预览，已应用事务与原始归档不回滚。
 
 ## 权限边界
 
