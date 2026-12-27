@@ -170,7 +170,7 @@ export class LedgerHub {
       return view
     }
     const walk = (folder) => ({ ...folder, databases: folder.databases.map(decorate), children: folder.children.map(walk) })
-    const result = { ok: true, home: this.home, backup_retention_ms: this.backupRetentionMs, folders: tree.folders.map(walk), unfiled: tree.unfiled.map(decorate), databases: this.catalog.listDatabases().map(decorate), backups: this.catalog.listBackups({ limit: 40 }).map((b) => ({ ...b, expires_at: b.created_at + this.backupRetentionMs })) }
+    const result = { ok: true, home: this.home, backup_retention_ms: this.backupRetentionMs, backup_policy: this.catalog.getBackupPolicy(), folders: tree.folders.map(walk), unfiled: tree.unfiled.map(decorate), databases: this.catalog.listDatabases().map(decorate), backups: this.catalog.listBackups({ limit: 40 }).map((b) => ({ ...b, usage: this.catalog.backupUsage(b.id), expires_at: b.created_at + this.backupRetentionMs })) }
     if (sessionId) {
       result.session = { policy: this.catalog.getPolicy(sessionId), archive: this.catalog.archiveState(sessionId), note: this.catalog.noteText(sessionId) }
     }
@@ -200,7 +200,7 @@ export class LedgerHub {
         '按需调用 ledger_browse(code)：不带 code 读总目录；目录暗号返回下级目录和数据库；数据库暗号返回该库的轻量轮次卡片。',
         '目录找不到时再用 ledger_search(query, code?) 关键词兜底。',
         '先读卡片摘要；需要时用 ledger_read(round_id, layers) 自选 summary / core / body / reasoning / tools_summary / tools / raw，只取必要层以节省 token。',
-        '默认只读。整理或修改须调用 ledger_organize / ledger_write 生成变更预览；非信任模式等待用户在弹窗确认；信任模式也强制先备份。',
+        '默认只读。整理或修改须调用 ledger_organize / ledger_write 生成变更预览；非信任模式等待用户在弹窗确认；信任模式也先确保整库恢复点可用再写入。',
         '用户手动选取的保存请求用 ledger_requests 查看，再 ledger_archive_request 原样归档；归档后逐轮整理并标注关键词。',
       ],
       roots, unfiled_databases: unfiled, allowed_database_codes: allowed.map((d) => d.code),
@@ -396,7 +396,7 @@ export class LedgerHub {
     }
   }
 
-  proposeOrganize(sessionId, args, { curationRunId = null } = {}) {
+  proposeOrganize(sessionId, args, { curationRunId = null, deferApply = false } = {}) {
     let db
     if (curationRunId) {
       // Curation is a user's explicit one-off reading request. It does not turn
@@ -430,7 +430,7 @@ export class LedgerHub {
       changes.push({ type: old ? 'update' : 'create', collection: 'knowledge_entry', id: old?.id ?? null, title: title.slice(0, 240), before: old ? { kind: old.kind, title: old.title, content: old.content, status: old.status, confidence: old.confidence } : null, after: { kind, title: title.slice(0, 240), content, status: 'active', confidence } })
     }
     if (!changes.length) throw new LedgerError('NO_CHANGES', '没有产生任何变更，无需写入')
-    return this.#propose(sessionId, db, 'organize', `整理轮次《${one(payload.title, 48)}》：${changes.filter((c) => c.collection === 'knowledge_entry').length} 条知识，1 张索引卡`, args.reason ?? '', { changes, database: db.code }, payload)
+    return this.#propose(sessionId, db, 'organize', `整理轮次《${one(payload.title, 48)}》：${changes.filter((c) => c.collection === 'knowledge_entry').length} 条知识，1 张索引卡`, args.reason ?? '', { changes, database: db.code }, payload, { deferApply })
   }
 
   proposeWrite(sessionId, args) {
@@ -467,30 +467,60 @@ export class LedgerHub {
     return this.#propose(sessionId, db, 'upsert', `写入或更新 ${changes.length} 条知识条目到 ${db.name}`, args.reason ?? '', { changes, database: db.code }, { entries: payloadEntries })
   }
 
-  #propose(sessionId, db, kind, summary, reason, preview, payload) {
+  #propose(sessionId, db, kind, summary, reason, preview, payload, { deferApply = false } = {}) {
     const op = this.catalog.createOperation({ sessionId, databaseId: db.id, kind, summary, reason, preview, payload })
     const policy = this.catalog.getPolicy(sessionId)
-    if (policy.trust_mode) {
+    if (policy.trust_mode && !deferApply) {
       const applied = this.applyOperation(op.id, { trusted: true })
-      return { ok: true, applied: applied.status === 'applied', trusted_mode: true, operation: applied, message: applied.status === 'applied' ? '信任模式：已强制生成备份并写入。' : `写入失败：${applied.error}` }
+      return { ok: true, applied: applied.status === 'applied', trusted_mode: true, operation: applied, message: applied.status === 'applied' ? '信任模式：已受整库备份保护并写入。' : `写入失败：${applied.error}` }
     }
     return { ok: true, applied: false, requires_confirmation: true, trusted_mode: false, operation: op, message: '变更尚未写入。已生成逐项前后预览；必须由用户在弹窗中确认（可同时决定是否开启本对话信任模式）。' }
   }
 
-  applyOperation(opId, { trusted = false, confirmedByUser = false } = {}) {
+  /**
+   * Recovery points are deliberately batched by the user's chosen cadence:
+   * one per conversation and database, or one for every 20 knowledge writes.
+   * Reusing a point never skips the pre-write backup on the first write of a
+   * new scope. A missing file is never treated as a reusable recovery point.
+   */
+  #backupForOperation(db, op, trusted, automatic) {
+    const policy = this.catalog.getBackupPolicy()
+    const cadence = policy.mode === 'conversation' ? '每个对话一份备份' : `每累计 ${policy.entry_batch} 条知识一份备份`
+    // Only recovery points created for this cadence are reusable. Legacy
+    // snapshots from the old once-per-write scheme (or the other cadence) stay
+    // visible until normal expiry/manual removal, but a new write never links
+    // itself to a baseline with different semantics.
+    const candidates = this.catalog.listBackups({ databaseId: db.id, limit: 500 }).filter((b) => String(b.reason ?? '').startsWith(cadence))
+    let reusable = null
+    if (policy.mode === 'conversation') {
+      reusable = candidates.find((b) => b.session_id === op.session_id && existsSync(b.path)) ?? null
+    } else {
+      const latest = candidates[0]
+      if (latest && existsSync(latest.path) && this.catalog.backupUsage(latest.id).entries < policy.entry_batch) reusable = latest
+    }
+    if (reusable) return { backup: reusable, reused: true }
+    const ts = new Date().toISOString().replace(/[-:.TZ]/g, '').slice(0, 14)
+    const path = join(this.backupsDir, `${safeFile(db.code)}_${ts}_${op.id}_${randomBytes(2).toString('hex')}.sqlite3`)
+    const written = this.store(db.id).backupTo(path)
+    const checksum = createHash('sha256').update(readFileSync(path)).digest('hex')
+    const backup = this.catalog.addBackup({
+      id: `bk_${randomBytes(6).toString('hex')}`, database_id: db.id, operation_id: op.id, session_id: op.session_id,
+      reason: `${cadence} · ${trusted ? '信任模式自动写入' : automatic ? '一键入库自动写入（AI已审核查重）' : '用户确认写入'}：${op.summary}`,
+      path, bytes: written.bytes, checksum,
+    })
+    this.#scheduleBackupCleanup()
+    return { backup, reused: false }
+  }
+
+  applyOperation(opId, { trusted = false, confirmedByUser = false, automatic = false } = {}) {
     const op = this.catalog.getOperationRaw(opId)
     if (!op) throw new LedgerError('OPERATION_NOT_FOUND', '找不到变更操作', 404)
     if (op.status !== 'pending') throw new LedgerError('OPERATION_NOT_PENDING', `该操作已是 ${op.status} 状态`, 409)
     const db = this.catalog.getDatabase(op.database_id)
     if (!db) throw new LedgerError('DATABASE_NOT_FOUND', '目标数据库不存在', 404)
-    const ts = new Date().toISOString().replace(/[-:.TZ]/g, '').slice(0, 14)
     let backup = null
     try {
-      const path = join(this.backupsDir, `${safeFile(db.code)}_${ts}_${op.id}_${randomBytes(2).toString('hex')}.sqlite3`)
-      const written = this.store(db.id).backupTo(path)
-      const checksum = createHash('sha256').update(readFileSync(path)).digest('hex')
-      backup = this.catalog.addBackup({ id: `bk_${randomBytes(6).toString('hex')}`, database_id: db.id, operation_id: op.id, session_id: op.session_id, reason: `${trusted ? '信任模式自动写入' : '用户确认写入'}：${op.summary}`, path, bytes: written.bytes, checksum })
-      this.#scheduleBackupCleanup()
+      backup = this.#backupForOperation(db, op, trusted, automatic).backup
       const store = this.store(db.id)
       let result
       if (op.kind === 'organize') {

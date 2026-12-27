@@ -19,21 +19,22 @@
 - `ledger_organize` / `ledger_write` 只能提出操作：控制面 `operations(status=pending)` 保存预览与待执行 payload。
 - 非信任：工具只返回 `requires_confirmation`。必须用户通过同源 UI `/operations/confirm`（单条）或 `/operations/confirm-batch`（多条一次确认）确认。批量接口先整批校验会话归属、ID 存在与数量上限，再开始任何写入；对已处理项只跳过，不重复执行。
 - 信任：只属于 `session_policies.trust_mode` 当前会话，AI 无工具修改它；用户只能在弹窗确认时或设置中显式开，随时可关。
-- 应用任何操作前均生成整库备份并校验成功，再执行；如果写入抛错标 failed，不吞掉备份或错误。批量确认逐项走同一个 `applyOperation` 闸门，因此每条各有完整快照、校验和与独立结果；一条失败只标记该条，其余条目继续。SQLite 写入事务仍由 `node:sqlite` 同步执行并按创建顺序提交，不把同库写入伪装成多线程并发；真正的并行用于独立模型调用，一次 HTTP 请求与一次确认即可完成整批。
+- 应用任何操作前均须有可用的整库恢复点：`#backupForOperation` 按用户选定节奏决定复用还是新建，新建时用一致的 SQLite 快照并保存校验和，写入抛错标 failed 且不吞掉错误或关联恢复点。只有原因以当前节奏标识开头的快照才可复用，旧版逐次快照或其他节奏快照保留可见但不被新写入关联。默认 `conversation`：同一 `session_id` 在同一目标库的首笔写入前新建，此后复用最新且文件仍存在的同节奏基线；新对话、新数据库、基线被删除/到期后都会新建。`entries`：每份快照从零计数，`operations.backup_id` 关联由其保护的成功写入，累计写入或更新的知识条目达到 20 后，下一次写入前换新快照；跨过阈值的那个原子操作仍共享旧基线，软归档不增加计数。恢复点始终是完整数据库快照，所以恢复一个复用的基线会影响该时刻之后的同期其他写入；界面在备份节奏与恢复处明确说明。批量确认每项仍走同一个 `applyOperation` 闸门，逐项返回成功/失败及关联恢复点，一条失败只标记该条，其余条目继续。SQLite 写入事务由 `node:sqlite` 同步执行，并发的只是独立模型调用。
 - 写入备份是临时恢复点：`BACKUP_RETENTION_MS = 24h`，以 `backups.created_at` 计算到期，`created_at + 24h <= 当前时间` 即可清理。宿主启动先扫一次以覆盖停机期间到期的快照，并在每次新增、删除或清理后按最早到期时间重排 `unref` 定时器。自动清理和 `POST /api/dialogue-ledger/backups/delete` 共用同一删除闸门：只允许 `backups/` 的直接子文件，拒绝目录、越界路径或失控的目录元数据；先卸载快照文件，成功或文件本已不存在时才移除 `backups` 记录。删除失败保留记录并退避重试。操作历史里的 `backup_id` 是审计引用，不保证已过期的恢复点仍可恢复。手动或自动删除只影响选择/到期的写入备份，不删除正在使用的数据库、已写入内容或 `.before-restore-*` 留存副本。
 - 删除知识为软归档；删除会话只能走 manager 风险检查，未确认不调用文件系统删除。
-- 后台整理不是新的写权限：它只调用 `proposeOrganize`。非信任时停在 `awaiting_confirmation`；信任时 `applyOperation` 先做 `VACUUM INTO` 整库快照并记 SHA-256，再写索引卡/知识条目。原文归档与 AI 知识写入是两条授权路径。
+- 后台整理不是新的写权限：它只调用 `proposeOrganize`。普通任务非信任时停在 `awaiting_confirmation`；信任时 `applyOperation` 先按节奏确保整库快照可用，再写索引卡/知识条目。唯一自动写入口是用户点击某个对话「一键入库」创建的 `curation_runs.auto_apply=1` 任务：逐轮草稿即使处于信任模式也先挂起，统一 AI 查重后才可调用 `applyOperation({automatic:true})`；它不改变长期 `ai_enabled/trust_mode`，也不授权其他待确认操作。原文归档与 AI 知识写入仍是两条授权路径。
 - 自动模型整理只在 `mode=automatic`、`ai_enabled=true`、目标库存在且该轮从生效位置之后开始时排队；输入固定上限，不把整轮巨型工具输出直接灌给模型。原始 `raw_events` 永不裁剪。
 
 ## 并行调度与 AI 选取入库
 
 - 工作槽默认 3、可配置 1–8；领取任务/更新状态是事件循环上的同步短操作，模型流是异步 I/O。每个任务独立 `AbortController`，停止时统一中止并把中断行重新排队。筛选完成的同一轮询会立即补槽运行其生成的逐轮整理任务，不需要重新发请求。
 - 2.3.0 的执行路由只决定由谁产出候选整理结果：`auto` 在 DSH `subagents` 服务、`spawn` 提供器和存活主代理都可用时选真实子代理，否则回退原来的直接模型调用；`subagent` 要求必须有真实子代理；`direct` 不创建子代理。设置存 `settings.organizer_executor`，任务进行中不改写已选方式，新任务读取最新设置。
-- 子代理通过 `ctx.subagents.startActivation({ provider:'spawn', parent, prompt, signal, delivery:'caller', maxDepth:0, agentOptions, outputSchema })` 启动。`parent` 优先取任务来源会话的存活根代理，否则取任一存活 DSH 根代理；任务输入只有整理器生成的紧凑投影和明确的数据隔离约束，不附父对话历史。`delivery:'caller'` 让逐语自行等待并释放，不向父对话投递完成消息。支持的提供器用 `ORGANIZATION_OUTPUT_SCHEMA` / `SCREENING_OUTPUT_SCHEMA` 结构化返回，否则解析最终文本；应用侧归一化与校验从不省略。每次运行无论成功、失败、超时、取消或宿主卸载都调用 `dispose()` 释放子代理槽。
+- 子代理通过 `ctx.subagents.startActivation({ provider:'spawn', parent, prompt, signal, delivery:'caller', agentOptions, outputSchema })` 启动，**省略 `maxDepth`**：它表示允许的绝对子代深度，不是还要向下委派的层数；顶层父代理的子代深度为 1，2.3.x 的 `maxDepth:0` 会被 DSH 2.0.28-next 的 `resolveChildDepth` 正确拒绝。子代理提示仍明确禁止继续委派，外层由 DSH 配置策略决定；启动时 `requeueLegacyDepthFailures` 只重排历史上精确匹配该错误的基础设施失败，不重排普通失败。`parent` 优先取任务来源会话的存活根代理，否则取任一存活 DSH 根代理；任务输入只有整理器生成的紧凑投影和明确的数据隔离约束，不附父对话历史。`delivery:'caller'` 让逐语自行等待并释放，不向父对话投递完成消息。支持的提供器用 `ORGANIZATION_OUTPUT_SCHEMA` / `SCREENING_OUTPUT_SCHEMA` / `DEDUP_OUTPUT_SCHEMA` 结构化返回，否则解析最终文本；应用侧归一化与校验从不省略。每次运行无论成功、失败、超时、取消或宿主卸载都调用 `dispose()` 释放子代理槽。
 - `capacityOf(parent)` 在领取前探测 DSH 子代理树实时容量；若在领取与 `startActivation` 准入之间被其他成员占满，`ACTIVATION_LIMIT_REACHED` 转为等待下一轮询，相关任务回到 queued、不标失败、不计有效尝试。`organizer_jobs` 与 `curation_runs/items` 增补 `executor / subagent_id / subagent_name` 便于界面和重试追溯。旧控制面读取 `PRAGMA table_info` 后只增列，不重写旧行。
 - 用户在管理面板勾选对话和目标库是一次显式策展授权：插件先读取原生会话并把真实用户轮次原文幂等归档，再由模型根据紧凑目录返回 `decisions[{turn_no,keep,title,reason}]`。只接受实际候选轮次整数；缺失决定按跳过，保留数量有上限，已有卡片的轮次不送模型。
-- 筛选不是写入知识：`curation_items` 记录保留/跳过与理由。保留项调用独立整理输入，校验后由 `hub.proposeOrganize(..., { curationRunId })` 创建同一 `operations` 预览；活动任务的来源会话与目标库被固定，越过常规 `ai_enabled` 的只是这次用户明确发起的读取，不授予持续读取或直接 SQL。非信任停在确认；信任模式仍由 `applyOperation` 强制备份后写入。
-- 新表仅通过 `CREATE TABLE IF NOT EXISTS` 增补，2.3.0 的执行者列通过受控 `ALTER TABLE … ADD COLUMN` 追加，存量控制面无损迁移。已应用项不会因重试重复写入；失败/被拒项重试只清除其旧预览并重新排队。取消中止活跃请求（含子代理的 AbortSignal）、拒绝仍待确认的预览，已应用事务与原始归档不回滚。
+- 筛选不是写入知识：`curation_items` 记录保留/跳过与理由。保留项调用独立整理输入，校验后由 `hub.proposeOrganize(..., { curationRunId })` 创建同一 `operations` 预览；活动任务的来源会话与目标库被固定，越过常规 `ai_enabled` 的只是这次用户明确发起的读取，不授予持续读取或直接 SQL。普通批量非信任停在确认；信任模式仍由 `applyOperation` 按备份节奏写入。
+- **一键入库的独立查重阶段**：`POST /curation/one-click` 只创建一个 `auto_apply=1` 的运行。各轮草稿经 `deferApply` 挂起，即使会话信任已开也不提前应用。全部草稿就绪后调度器只允许一个任务通过 `claimCurationReview`（`review_started_at` 原子置位），用 `dedupSystemPrompt` 与 `DEDUP_OUTPUT_SCHEMA` 在另一独立模型/子代理调用中比较「目标库有效知识清单 + 所有草稿」。清单最多读最近 500 条有效知识，再按 `maxChars` 与条目摘要上限截取；草稿逐条用稳定 `draft_id = operationId:entryIndex` 标识，遗漏的决定按保留处理，只有显式 `keep=false` 才剔除，绝不能删已有知识。全部剔除则拒绝草稿操作、条目标记 skipped 并保留理由；部分剔除则经 `revisePendingOperation` 同时收窄 payload 与变更预览后 `applyOperation({automatic:true})`。审核调用失败时草稿仍 pending、没有写入或备份；运行标 failed，重试只唤醒已有草稿再审核。轮询 `#refreshCurationRun` 不覆盖正在审核/审核失败的状态，只有审核者最终 `force` 刷新才发布结果。每个成功写入仍按全局备份节奏获得整库恢复点。
+- 新表仅通过 `CREATE TABLE IF NOT EXISTS` 增补，2.3.0 的执行者列与 2.4.0 的 `curation_runs.auto_apply / review_started_at` 通过 `PRAGMA table_info` 检查后受控 `ALTER TABLE … ADD COLUMN` 追加，存量控制面无损迁移。已应用项不会因重试重复写入；失败/被拒项重试只清除其旧预览并重新排队。取消中止活跃请求（含子代理的 AbortSignal 与 dedup key）、拒绝仍待确认的预览，已应用事务与原始归档不回滚。手动请求在原文归档后按 `archived` 状态持续对账：AI 开关关闭时保留待整理，开启后由 `#enqueueManualRounds` 幂等补建缺失的 `manual_round` 子任务，崩溃或升级无需重新选择；任一轮失败或取消会把错误与“原文已保留”写到请求本身，重试清除请求失败态，全部选中轮次都有卡片后才标 `organized`。
 
 ## 权限边界
 
@@ -51,6 +52,9 @@
 
 ## 内置存储维护边界
 
+- 客户端 2.4.0 将「统一会话管理与留存提醒」与「存储压缩、迁移与重启」合并为单个 `SessionMaintenancePanel`：一次刷新调用 `GET /inventory`，宿主只列一次会话目录，同时返回带 A/B 风险的会话行和存储维护状态；旧的 `/sessions`、`/maintenance` 路由保留兼容。界面只渲染一行一票的原生会话列表，批量留存检查与 `.dsh-chat.gz` 导出共用勾选集，留存确认、压缩保护与备份策略不变。
+- **盘点热路径**：`ConversationManager.riskFor` 先用 SQLite 存档状态分类。B、待处理、失败记录无需打开原生日志；只有表面干净的 A 记录才核对 `user/message`、`assistant/message`、`tool/call`、`tool/result` 的最后活动位置。加载中的会话直接折叠宿主可复用的不可变 `snapshotEvents`，不调用会完整读取、重放并深拷贝的 `sessionQuery.readSession`。冷日志读取受上限 4 的并发约束，成功结果按 `listSessions` 的文件台账修订指纹缓存；实时结果按单调递增的事件序号缓存，序号或指纹变化立即重读，失败不缓存。`/sessions` 与 `/batch-preview` 仍执行同样的风险规则，不能把 B 的未读取误当 safe。
+- **vendored 目录枚举**：上游 `listSessions` 原本逐个会话串行 stat 并扫描标题；逐语仅把元数据检查改为最多 8 路并发（不读正文），候选目录顺序、输出顺序、符号链接校验与错误的传播保持原语义。冷日志正文只在干净 A 的核对中读取，不再随全部会话的总大小增长。
 - 同源路由 `/maintenance*` 管理压缩设置、立即压缩、单条压缩/解压、导出、导入、来源与重启；不转发上游未经留存检查的删除路由。
 - 维护操作与删除共用 vendored `withHomeMutation` 队列。压缩前核对来源修订与写所有权；运行中/仍被宿主加载的记录不会通过压缩；置顶记录由自动策略跳过。
 - 压缩产生原生 `.dsh-conversation.gz` 与摘要；读取拦截在宿主 `open()` 时透明恢复。刚解压/访问的记录会更新访问标记，自动策略不会马上把它再次压回。

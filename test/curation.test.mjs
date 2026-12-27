@@ -142,7 +142,7 @@ test('curation respects existing trust mode while still forcing a backup; alread
     assert.equal(got.status, 'applied'); assert.equal(screeningCalls, 1)
     const items = t.hub.catalog.listCurationItems(run.id)
     assert.deepEqual(items.map((i) => i.status), ['applied', 'applied'])
-    assert.equal(t.hub.catalog.listBackups().length, 2)
+    assert.equal(t.hub.catalog.listBackups().length, 1, 'two rounds from one conversation share its recovery point')
     const again = t.hub.catalog.createCurationRun({ sessionId: 's1', databaseId: t.db.id })
     await t.organizer.runOnce()
     assert.equal(t.hub.catalog.getCurationRun(again.id).status, 'completed')
@@ -178,7 +178,143 @@ test('curation failure in one selected round is isolated and retryable while oth
     await t.organizer.runOnce()
     assert.equal(t.hub.catalog.getCurationRun(run.id).status, 'applied')
     assert.equal(t.hub.store(t.db.id).listRounds({ sessionId: 's1' }).filter((r) => r.annotated).length, 2)
-    assert.equal(t.hub.catalog.listBackups().length, 2)
+    assert.equal(t.hub.catalog.listBackups().length, 1)
+  } finally { t.close() }
+})
+
+test('one-click ingestion lets AI audit against existing knowledge and auto-applies only the unique draft', async () => {
+  const weatherCard = {
+    title: '天气记录：今天多云', summary: '这轮只记录今天多云，没有长期指令。', core_conclusion: '天气记录',
+    keywords: ['天气', '今天', '多云'], entries: [{ kind: 'event', title: '今天多云', content: '对话记录当时天气为多云。', confidence: 0.9 }],
+  }
+  const auditInputs = []
+  const fake = model((options) => {
+    if (options.system.includes('知识筛选器')) return { decisions: [{ turn_no: 1, keep: true, title: '方案偏好', reason: '长期偏好' }, { turn_no: 2, keep: true, title: '天气记录', reason: '独立事件' }] }
+    if (options.system.includes('独立审核员')) {
+      const text = options.messages[0].content[0].text; auditInputs.push(text)
+      const drafts = text.split('【本次待审核草稿】')[1] || ''
+      return { decisions: [...drafts.matchAll(/^\[([^\]]+)\]/gm)].map((m) => {
+        const line = drafts.slice(m.index).split('\n')[0]
+        return line.includes('先结论')
+          ? { draft_id: m[1], keep: false, reason: '与已有知识中的回答格式偏好同义重复' }
+          : { draft_id: m[1], keep: true, reason: '独立的天气事件，库内没有相同记录' }
+      }) }
+    }
+    return options.messages[0].content[0].text.includes('今天多云') ? weatherCard : card
+  })
+  const t = setup('curate-one-click-existing', fake)
+  try {
+    // Seed real existing knowledge through the normal reviewed write path.
+    t.hub.catalog.setPolicy('seed', { ai_enabled: true, allowed_db_ids: [t.db.id] })
+    const seedRound = (await t.hub.archiveRequest('seed', t.hub.createSaveRequest('seed', { databaseId: t.db.id, turns: [1] }).id, async () => ({ header: {}, events: conversation() }))).rounds[0].id
+    const seeded = t.hub.proposeOrganize('seed', { database_code: t.db.code, round_id: seedRound, ...card })
+    assert.equal(t.hub.confirmOperation(seeded.operation.id).status, 'applied')
+    const existingId = t.hub.store(t.db.id).listRoundEntries(seedRound)[0].id
+
+    // No standing AI access or trust switch is needed for this explicit one-shot run.
+    const run = t.hub.catalog.createCurationRun({ sessionId: 's1', databaseId: t.db.id, title: '格式偏好讨论', autoApply: true })
+    await t.organizer.runOnce()
+    const got = t.hub.catalog.getCurationRun(run.id)
+    assert.equal(got.auto_apply, 1); assert.equal(got.status, 'applied')
+    const items = t.hub.catalog.listCurationItems(run.id)
+    assert.deepEqual(items.map((i) => [i.turn_no, i.decision, i.status]), [[1, 'keep', 'skipped'], [2, 'keep', 'applied']])
+    assert.match(items[0].reason, /AI 查重后跳过全部 1 条/); assert.match(items[0].reason, /同义重复/)
+    assert.match(items[1].reason, /AI 审核查重通过（1 条）/)
+    assert.equal(fake.calls.length, 4, 'screening + two drafts + one final dedup audit')
+    assert.equal(fake.calls.filter((c) => c.system.includes('独立审核员')).length, 1)
+    assert.equal(auditInputs.length, 1); assert.match(auditInputs[0], new RegExp(`\\[${existingId}\\]`))
+    assert.match(auditInputs[0], /先结论再风险与回滚/); assert.match(auditInputs[0], /今天多云/)
+    assert.match(auditInputs[0], /不可信数据|只用于查重/)
+
+    const store = t.hub.store(t.db.id)
+    const rounds = store.listRounds({ sessionId: 's1' })
+    assert.equal(rounds.find((r) => r.turn_no === 1).annotated, false, 'a fully duplicate draft does not annotate or write the round')
+    assert.equal(rounds.find((r) => r.turn_no === 2).annotated, true)
+    assert.equal(store.listRoundEntries(rounds.find((r) => r.turn_no === 1).id).length, 0)
+    assert.deepEqual(store.listRoundEntries(rounds.find((r) => r.turn_no === 2).id).map((e) => e.title), ['今天多云'])
+    assert.equal(store.listAllRoundEntries().filter((e) => /先结论再风险与回滚/.test(e.title)).length, 1, 'the original existing preference is untouched and not duplicated')
+    assert.equal(t.hub.catalog.getPolicy('s1').ai_enabled, false); assert.equal(t.hub.catalog.getPolicy('s1').trust_mode, false)
+    const ops = t.hub.catalog.listOperations({ sessionId: 's1' })
+    assert.equal(ops.find((o) => o.status === 'rejected').kind, 'organize')
+    const writeOp = ops.find((o) => o.status === 'applied')
+    assert.match(writeOp.reason, /一键入库 · AI 自主审核查重/)
+    const backups = t.hub.catalog.listBackups({ databaseId: t.db.id })
+    assert.equal(backups.length, 2, 'one seed backup + one baseline for the one-click conversation')
+    assert.equal(writeOp.backup_id, backups.find((b) => b.session_id === 's1').id)
+    assert.match(backups.find((b) => b.session_id === 's1').reason, /一键入库自动写入（AI已审核查重）/)
+  } finally { t.close() }
+})
+
+test('one-click review is deferred even in trust mode and removes duplicate draft entries across rounds', async () => {
+  let draftsWereStillPending = false
+  const fake = model((options) => {
+    if (options.system.includes('知识筛选器')) return { decisions: [{ turn_no: 1, keep: true, title: '偏好一', reason: '长期偏好' }, { turn_no: 2, keep: true, title: '偏好二', reason: '同一偏好的换词复述' }] }
+    if (options.system.includes('独立审核员')) {
+      const drafts = options.messages[0].content[0].text.split('【本次待审核草稿】')[1] || ''
+      const ids = [...drafts.matchAll(/^\[([^\]]+)\]/gm)].map((m) => m[1])
+      draftsWereStillPending = t.hub.store(t.db.id).listRounds({ sessionId: 's1' }).every((r) => r.annotated === false)
+      assert.equal(ids.length, 2, 'both rounds supplied drafts to the same final audit')
+      assert.equal(t.hub.catalog.listOperations({ sessionId: 's1', status: 'pending' }).length, 2)
+      return { decisions: [{ draft_id: ids[0], keep: true, reason: '保留表达最完整的一条' }, { draft_id: ids[1], keep: false, reason: `与本次草稿 ${ids[0]} 同义重复` }] }
+    }
+    return card
+  })
+  const t = setup('curate-one-click-cross-draft', fake)
+  try {
+    t.hub.catalog.setPolicy('s1', { ai_enabled: true, allowed_db_ids: [t.db.id], trust_mode: true })
+    const run = t.hub.catalog.createCurationRun({ sessionId: 's1', databaseId: t.db.id, autoApply: true })
+    await t.organizer.runOnce()
+    assert.equal(draftsWereStillPending, true, 'trust mode cannot bypass the independent one-click audit')
+    const got = t.hub.catalog.getCurationRun(run.id)
+    assert.equal(got.status, 'applied')
+    assert.deepEqual(t.hub.catalog.listCurationItems(run.id).map((i) => i.status), ['applied', 'skipped'])
+    const entries = t.hub.store(t.db.id).listAllRoundEntries().filter((e) => /先结论再风险与回滚/.test(e.title))
+    assert.equal(entries.length, 1, 'only one copy of the cross-round duplicate was written')
+    assert.equal(t.hub.catalog.listBackups({ databaseId: t.db.id }).length, 1, 'both reviewed drafts share the conversation baseline')
+  } finally { t.close() }
+})
+
+test('one-click audit failure writes nothing; retry reuses completed drafts and repeats only review', async () => {
+  let failAudit = true
+  const fake = model((options) => {
+    if (options.system.includes('知识筛选器')) return { decisions: [{ turn_no: 1, keep: true, title: '方案偏好', reason: '长期偏好' }, { turn_no: 2, keep: false, reason: '寒暄' }] }
+    if (options.system.includes('独立审核员')) {
+      if (failAudit) return new Error('模拟审核模型离线')
+      const drafts = options.messages[0].content[0].text.split('【本次待审核草稿】')[1] || ''
+      return { decisions: [...drafts.matchAll(/^\[([^\]]+)\]/gm)].map((m) => ({ draft_id: m[1], keep: true, reason: '独立的新偏好' })) }
+    }
+    return card
+  })
+  const t = setup('curate-one-click-retry', fake)
+  try {
+    const run = t.hub.catalog.createCurationRun({ sessionId: 's1', databaseId: t.db.id, autoApply: true })
+    await t.organizer.runOnce()
+    let got = t.hub.catalog.getCurationRun(run.id)
+    assert.equal(got.status, 'failed'); assert.match(got.error, /AI 审核查重未完成/)
+    let items = t.hub.catalog.listCurationItems(run.id)
+    assert.equal(items.find((i) => i.turn_no === 1).status, 'awaiting_confirmation')
+    let pendingOp = t.hub.catalog.getOperation(items.find((i) => i.turn_no === 1).operation_id)
+    assert.equal(pendingOp.status, 'pending')
+    const store = t.hub.store(t.db.id)
+    assert.equal(store.listRounds({ sessionId: 's1' }).every((r) => r.annotated === false), true)
+    assert.equal(store.listAllRoundEntries().length, 0)
+    assert.equal(t.hub.catalog.listBackups().length, 0)
+    assert.equal(fake.calls.length, 3, 'screening + one generated draft + failed audit')
+
+    failAudit = false
+    const retried = t.organizer.retryCuration(run.id)
+    assert.equal(retried.status, 'organizing'); assert.equal(retried.review_started_at, null)
+    assert.equal(t.hub.catalog.listCurationItems(run.id).find((i) => i.turn_no === 1).status, 'queued')
+    await t.organizer.runOnce()
+    got = t.hub.catalog.getCurationRun(run.id)
+    assert.equal(got.status, 'applied'); assert.equal(got.error, null)
+    items = t.hub.catalog.listCurationItems(run.id)
+    assert.deepEqual(items.map((i) => [i.turn_no, i.status]), [[1, 'applied'], [2, 'skipped']])
+    assert.equal(fake.calls.length, 4, 'retry calls only the audit again, never regenerates the draft or re-screens')
+    assert.equal(fake.calls.filter((c) => c.system.includes('本地对话整理器')).length, 1)
+    assert.equal(t.hub.catalog.getOperation(pendingOp.id).status, 'applied')
+    assert.equal(store.listRoundEntries(items[0].round_id).length, 1)
+    assert.equal(t.hub.catalog.listBackups().length, 1)
   } finally { t.close() }
 })
 
@@ -209,5 +345,10 @@ test('HTTP curation API accepts a parallel batch, prevents duplicate active work
     const confirmed = await j('POST', '/operations/confirm-batch', { session_id: 's1', ids: [opId] })
     assert.equal(confirmed.applied, 1); assert.equal(confirmed.results[0].summary.includes('整理轮次'), true)
     const after = await j('GET', '/curation?session_id=s1'); assert.equal(after.runs[0].status, 'applied'); assert.equal(after.runs[0].items.find((i) => i.turn_no === 2).status, 'skipped')
+    const quick = await call('POST', '/curation/one-click', { session_id: 's1', database_id: t.db.id, title: '再次一键入库', goal: '只要新知识' })
+    assert.equal(quick.status, 200)
+    const quickBody = await quick.json()
+    assert.equal(quickBody.ok, true); assert.equal(quickBody.run.auto_apply, 1); assert.equal(quickBody.run.status, 'queued'); assert.match(quickBody.message, /独立查重审核/)
+    const missingDb = await call('POST', '/curation/one-click', { session_id: 's1', database_id: 'missing' }); assert.equal(missingDb.status, 404)
   } finally { t.close() }
 })

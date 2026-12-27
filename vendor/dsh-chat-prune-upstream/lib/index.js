@@ -760,8 +760,8 @@ async function listSessions(ctx) {
   const home = dshHome(ctx)
   const root = join(home, 'sessions')
   await assertManagedPath(home, root)
-  const out = []
   const slugs = await exists(root) ? await readdir(root, { withFileTypes: true }) : []
+  const candidates = []
   for (const slug of slugs) {
     if (!slug.isDirectory()) continue
     const slugRoot = join(root, slug.name)
@@ -776,6 +776,18 @@ async function listSessions(ctx) {
       if (!id.name.startsWith('session-')) continue
       const dir = join(slugRoot, id.name)
       await assertManagedPath(home, dir)
+      candidates.push({ id: id.name, workspace: slug.name, dir })
+    }
+  }
+  // 逐语修改（性能）：原版逐会话串行 stat/读标题，首次打开会为全部日志排队。
+  // 只并发元数据读取（上限 8），不读正文；仍按原目录顺序输出且错误语义不变。
+  const inspected = new Array(candidates.length)
+  let cursor = 0
+  const inspect = async () => {
+    for (;;) {
+      const index = cursor++
+      if (index >= candidates.length) return
+      const { id, workspace, dir } = candidates[index]
       let footprint
       try {
         footprint = await sessionFootprint(home, dir)
@@ -784,20 +796,21 @@ async function listSessions(ctx) {
         if (error.code === 'ENOENT') continue
         throw error
       }
-      out.push({
-        id: id.name,
-        workspace: slug.name,
+      const row = {
+        id,
+        workspace,
         // 标题：客户端靠它把 UI 的行（只有标题、没有 id）对回 sessionId
         title: await readSessionTitle(dir),
         ...footprint,
-        running: isSessionInUse(ctx, id.name),
-      })
-      const summary = await compressedSummary(dir)
-      if (summary) {
-        Object.assign(out[out.length - 1], summary, { mtime: summary.mtime, title: summary.title })
+        running: isSessionInUse(ctx, id),
       }
+      const summary = await compressedSummary(dir)
+      if (summary) Object.assign(row, summary, { mtime: summary.mtime, title: summary.title })
+      inspected[index] = row
     }
   }
+  await Promise.all(Array.from({ length: Math.min(8, candidates.length) }, inspect))
+  const out = inspected.filter(Boolean)
   // Include index-only rows so a partial deletion can be retried through the UI.
   const known = new Set(out.map((row) => row.id))
   const registry = workspaceRegistry(ctx)

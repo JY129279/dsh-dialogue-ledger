@@ -54,7 +54,7 @@ window.__ModuleLoader__.load({
     const workerLabel = (row) => row?.executor === 'subagent' ? `子代理${row.subagent_name ? ` ${row.subagent_name}` : ''}` : row?.executor === 'direct' ? '主模型直连' : ''
     function executorHint(status) {
       if (!status) return ''
-      if (status.effective === 'subagent') return `当前由子代理执行：筛选和逐轮整理会分别启动独立的 DSH 子代理，各自完成后把结果交回逐语校验、预览并按规则入库；子代理不会直接改库。数据库写入仍受确认与逐项备份保护。`
+      if (status.effective === 'subagent') return `当前由子代理执行：筛选、逐轮整理和一键入库的独立查重会分别启动 DSH 子代理，各自完成后把结果交回逐语校验；普通写入仍等人工确认，一键入库须通过查重才自动写入。子代理不会直接改库，写入仍受整库备份保护。`
       if (status.setting === 'direct') return '当前由主模型直连执行：任务直接调用当前对话的模型，不创建子代理。已有的确认、备份和权限规则不变。'
       if (status.setting === 'subagent') return `必须使用子代理，但当前不可用：${status.reason || '没有可用的子代理运行环境'}。任务会保留为待处理，待子代理恢复后再执行；也可以切换为自动选择或主模型直连。`
       return `子代理当前不可用，自动选择将回退为主模型直连：${status.reason || '没有可用的子代理运行环境'}。`
@@ -92,20 +92,20 @@ window.__ModuleLoader__.load({
         ? h(Btn, { kind: 'primary', onClick: onClose }, '完成')
         : h(React.Fragment, null,
           h(Btn, { disabled: busy, onClick: reject }, '拒绝此次变更'),
-          h(Btn, { kind: 'primary', disabled: busy, onClick: confirm }, busy ? '正在备份并写入…' : trust ? '信任并写入（先备份）' : '确认写入（先备份）'))
+          h(Btn, { kind: 'primary', disabled: busy, onClick: confirm }, busy ? '正在准备恢复点并写入…' : trust ? '信任并写入（受备份保护）' : '确认写入（受备份保护）'))
       return h(Modal, { title: done ? (done.status === 'applied' ? '写入完成' : '写入失败') : '逐语 · 写入前确认', onClose: done ? onClose : undefined, dismissable: done != null, footer: actions, footerLabel: '变更确认操作' },
         h('div', { className: 'dlx-list' },
           h('div', { className: 'dlx-row' }, h(Chip, { kind: 'A' }, op.database_code || ''), h(Chip, null, OP_KIND[op.kind] || '写入知识')),
           h('div', { style: { fontWeight: 650 } }, op.summary),
           op.reason ? h('div', { className: 'dlx-sub' }, `AI 的理由：${op.reason}`) : null,
-          done ? h(Message, { text: done.status === 'applied' ? `已写入并先生成了整库备份${done.backup_id ? `（${done.backup_id}）` : ''}。可读原文、工具记录与旧版本都保留。` : `本次未完成：${done.error || '未知错误'}。数据库备份与错误已保留。`, error: done.status !== 'applied' })
-            : h(Message, { text: '以下内容尚未写入。请核对数据库、逐项修改前后内容；确认后才会执行，且执行前强制生成完整 SQLite 备份。' }),
+          done ? h(Message, { text: done.status === 'applied' ? `已写入${done.backup_id ? `，由整库恢复点（${done.backup_id}）保护` : ''}。可读原文、工具记录与旧版本都保留。` : `本次未完成：${done.error || '未知错误'}。错误与该次操作关联的恢复点信息已保留。`, error: done.status !== 'applied' })
+            : h(Message, { text: '以下内容尚未写入。请核对数据库、逐项修改前后内容；确认后才会执行，并在写入前确保有可用的整库恢复点。' }),
           changes.map((c, i) => h('div', { key: c.id || i, className: 'dlx-diff' },
             h('div', { className: 'dlx-row' }, h('strong', null, c.title || c.id), h(Chip, { kind: c.type === 'delete' ? 'err' : c.type === 'create' ? 'ok' : '' }, c.type === 'create' ? '新增' : c.type === 'delete' ? '删除 / 软归档' : '修改'), c.collection ? h(Chip, null, c.collection === 'round_card' ? '索引卡' : '知识条目') : null),
             c.type !== 'create' ? h('div', null, h('span', { className: 'dlx-cap' }, '修改前'), h('pre', { className: 'dlx-pre' }, pretty(c.before))) : null,
             c.type !== 'delete' ? h('div', null, h('span', { className: 'dlx-cap' }, '修改后'), h('pre', { className: 'dlx-pre' }, pretty(c.after))) : null)),
           done ? null : h(React.Fragment, null,
-            h('div', { className: 'dlx-card', style: { display: 'flex', gap: 10, alignItems: 'center' } }, h(Switch, { checked: trust, onChange: setTrust, label: '为此对话开启信任模式' }), h('div', { className: 'dlx-grow' }, h('strong', null, '信任模式（仅此对话）'), h('div', { className: 'dlx-sub' }, '打开后，本对话后续写入无需逐次确认；每一次仍会先强制备份。关闭写入窗口即恢复只读。信任不等于可读其他数据库。'))),
+            h('div', { className: 'dlx-card', style: { display: 'flex', gap: 10, alignItems: 'center' } }, h(Switch, { checked: trust, onChange: setTrust, label: '为此对话开启信任模式' }), h('div', { className: 'dlx-grow' }, h('strong', null, '信任模式（仅此对话）'), h('div', { className: 'dlx-sub' }, '打开后，本对话后续写入无需逐次确认；每一次仍受整库备份保护，按「备份节奏」复用已有恢复点或先生成新快照。关闭写入窗口即恢复只读。信任不等于可读其他数据库。'))),
             h(Message, { text: error, error: true }))))
     }
 
@@ -133,19 +133,19 @@ window.__ModuleLoader__.load({
         : h(React.Fragment, null,
           h(Btn, { disabled: busy, onClick: onClose }, '暂不处理'),
           h(Btn, { kind: 'primary', disabled: busy || !ops?.length, onClick: confirmAll },
-            busy ? `正在确认 ${ops?.length || operationIds.length} 项…` : trust ? '全部信任并写入（先备份）' : `一次确认全部 ${ops?.length || operationIds.length} 项（先备份）`))
+            busy ? `正在确认 ${ops?.length || operationIds.length} 项…` : trust ? '全部信任并写入（受备份保护）' : `一次确认全部 ${ops?.length || operationIds.length} 项（受备份保护）`))
       return h(Modal, { title, onClose: busy ? undefined : onClose, dismissable: !busy, footer: actions, footerLabel: '批量写入确认操作' },
         h('div', { className: 'dlx-list' },
           !report && !ops && !loadError ? h('div', { className: 'dlx-sub' }, '正在读取全部变更预览，请稍候…') : null,
           loadError ? h(Message, { text: loadError, error: true }) : null,
           report ? h(React.Fragment, null,
-            h(Message, { text: report.message + (report.failed ? ' 失败项的错误和已生成的备份均已保留，其他项不受影响。' : ' 每项写入前都已独立生成整库备份。'), error: report.failed > 0 }),
+            h(Message, { text: report.message + (report.failed ? ' 失败项的错误与关联恢复点信息均已保留，其他项不受影响。' : ' 本次写入均受整库备份保护；达到所选节奏时已在写入前生成新快照。'), error: report.failed > 0 }),
             (report.results || []).map((r) => h('div', { key: r.id, className: 'dlx-card', style: { display: 'grid', gap: 5 } },
               h('div', { className: 'dlx-row' }, h(Chip, { kind: r.applied ? 'ok' : r.skipped ? 'B' : 'err' }, r.applied ? (r.skipped ? '此前已写入 · 跳过' : '已写入') : r.skipped ? '已处理 · 跳过' : '写入失败'), h('strong', { className: 'dlx-grow' }, r.summary)),
-              h('div', { className: 'dlx-cap' }, r.backup_id ? `写入前备份：${r.backup_id}` : '未生成新的备份'),
+              h('div', { className: 'dlx-cap' }, r.backup_id ? `本次操作关联的整库备份：${r.backup_id}` : '本次操作未关联整库备份'),
               r.error ? h('div', { style: { color: C.error, fontSize: 12 } }, r.error) : null)))
             : ops ? h(React.Fragment, null,
-              h(Message, { text: `以下 ${ops.length} 个写入都尚未执行。一次确认后提交整批，每项都会先独立生成完整 SQLite 备份，再写入自己的数据库；某项失败不会抹去其他成功项或已经生成的备份。` }),
+              h(Message, { text: `以下 ${ops.length} 个写入都尚未执行。一次确认后提交整批；写入前按「备份节奏」复用已有恢复点或先生成完整 SQLite 备份，再写入各自的数据库。某项失败不会抹去其他成功项或已有恢复点。` }),
               ops.map((op) => h('div', { key: op.id, className: 'dlx-card', style: { display: 'grid', gap: 7 } },
                 h('div', { className: 'dlx-row' }, h(Chip, { kind: 'A' }, op.database_code || ''), h(Chip, null, OP_KIND[op.kind] || '写入知识'), h('span', { className: 'dlx-cap' }, fmtTime(op.created_at))),
                 h('div', { style: { fontWeight: 650 } }, op.summary),
@@ -159,7 +159,7 @@ window.__ModuleLoader__.load({
             h('div', { className: 'dlx-card', style: { display: 'flex', gap: 10, alignItems: 'center' } },
               h(Switch, { checked: trust, disabled: busy, onChange: setTrust, label: '为此对话开启信任模式' }),
               h('div', { className: 'dlx-grow' }, h('strong', null, '信任模式（仅此对话）'),
-                h('div', { className: 'dlx-sub' }, trust ? '确认本批后，本对话今后新生成的写入也会逐项先强制备份再自动执行；可随时在子页关闭。信任不等于可读其他数据库。' : '保持关闭：只执行本次你确认的这批写入；之后新生成的写入仍需确认。打开后仅影响当前对话，且每次写入仍先强制备份。'))),
+                h('div', { className: 'dlx-sub' }, trust ? '确认本批后，本对话今后新生成的写入也会受整库备份保护并自动执行，按备份节奏复用或新建恢复点；可随时在子页关闭。信任不等于可读其他数据库。' : '保持关闭：只执行本次你确认的这批写入；之后新生成的写入仍需确认。打开后仅影响当前对话，且每次写入仍受备份保护。'))),
             error ? h(Message, { text: error, error: true }) : null)))
     }
 
@@ -184,7 +184,7 @@ window.__ModuleLoader__.load({
       useEffect(() => { load(); const timer = setInterval(load, 3500); return () => clearInterval(timer) }, [load])
       const policy = info?.policy; const enabled = policy?.ai_enabled === true; const label = info?.archive?.label || 'B'
       return h(React.Fragment, null,
-        h('button', { type: 'button', className: 'dlx-role-switch', title: `逐语数据库：${enabled ? '已开启（默认只读）' : '未开启'} · 会话标签 ${label}${policy?.trust_mode ? ' · 信任模式（强制备份）' : ''}`, 'aria-label': `逐语数据库开关，${enabled ? '已开启' : '未开启'}`, 'aria-pressed': enabled, onClick: (e) => { e.preventDefault(); e.stopPropagation(); setPerm(true) }, onPointerDown: (e) => e.stopPropagation() },
+        h('button', { type: 'button', className: 'dlx-role-switch', title: `逐语数据库：${enabled ? '已开启（默认只读）' : '未开启'} · 会话标签 ${label}${policy?.trust_mode ? ' · 信任模式（整库备份保护）' : ''}`, 'aria-label': `逐语数据库开关，${enabled ? '已开启' : '未开启'}`, 'aria-pressed': enabled, onClick: (e) => { e.preventDefault(); e.stopPropagation(); setPerm(true) }, onPointerDown: (e) => e.stopPropagation() },
           h('span', { className: `dlx-dot ${enabled ? 'on' : ''}` }), h('span', null, `库 · ${label}`)),
         perm && policy ? h(PermissionDialog, { sessionId, policy, onClose: () => setPerm(false), onSaved: () => load() }) : null,
         opIds?.length ? h(BatchConfirmDialog, { key: 'sidebar-batch', sessionId, operationIds: opIds, onClose: () => { for (const id of opIds) dismissed.current.add(id); setOpIds(null); load() }, onApplied: () => load() }) : null)
@@ -208,7 +208,7 @@ window.__ModuleLoader__.load({
       const rootRef = useRef(null); useEffect(() => { const el = rootRef.current; if (el && typeof el.scrollTo === 'function') el.scrollTo(0, 0) }, [sessionId])
       return h('div', { className: 'dlx-root', ref: rootRef },
         h('style', null, CSS),
-        h('div', { className: 'dlx-row', style: { marginBottom: 6 } }, h('h2', { style: { margin: 0, fontSize: 20 } }, '逐语 · 对话知识台账'), h(Chip, { kind: archive?.label || 'B', title: archive?.label === 'A' ? '曾成功录入数据库' : '从未成功录入数据库' }, archive?.label === 'A' ? 'A · 曾成功录入' : 'B · 从未录入'), policy?.ai_enabled ? h(Chip, { kind: 'ok', onClick: () => setPerm(true), title: '点击调整当前对话允许 AI 读取的数据库', 'aria-label': 'AI 可访问，默认只读；点击调整访问范围' }, 'AI 可访问（默认只读）') : h(Chip, { onClick: () => setPerm(true), title: '点击选择当前对话允许 AI 读取的数据库', 'aria-label': 'AI 访问关闭；点击设置访问范围' }, 'AI 访问关闭'), policy?.trust_mode ? h(Chip, { kind: 'B' }, '信任模式 · 每次强制备份') : null),
+        h('div', { className: 'dlx-row', style: { marginBottom: 6 } }, h('h2', { style: { margin: 0, fontSize: 20 } }, '逐语 · 对话知识台账'), h(Chip, { kind: archive?.label || 'B', title: archive?.label === 'A' ? '曾成功录入数据库' : '从未成功录入数据库' }, archive?.label === 'A' ? 'A · 曾成功录入' : 'B · 从未录入'), policy?.ai_enabled ? h(Chip, { kind: 'ok', onClick: () => setPerm(true), title: '点击调整当前对话允许 AI 读取的数据库', 'aria-label': 'AI 可访问，默认只读；点击调整访问范围' }, 'AI 可访问（默认只读）') : h(Chip, { onClick: () => setPerm(true), title: '点击选择当前对话允许 AI 读取的数据库', 'aria-label': 'AI 访问关闭；点击设置访问范围' }, 'AI 访问关闭'), policy?.trust_mode ? h(Chip, { kind: 'B' }, '信任模式 · 写入受备份保护') : null),
         h('div', { className: 'dlx-sub', style: { marginBottom: 12 } }, '完整原始过程先归档，再由 AI 整理索引卡与原子知识。用户可在这里主动存档；AI 是否可读由该对话独立决定。'),
         msg.text ? h(Message, { text: msg.text, error: msg.error }) : null,
         h('div', { className: 'dlx-card', style: { marginTop: 10, display: 'grid', gap: 10 } },
@@ -222,7 +222,7 @@ window.__ModuleLoader__.load({
             h(Btn, { kind: policy?.mode === 'automatic' ? 'primary' : '', disabled: busy, onClick: () => setMode('automatic') }, '自动逐条归档（推荐）')),
           h('div', { 'aria-live': 'polite', className: 'dlx-sub' }, policy?.mode === 'automatic' ? `自动模式只对切换后的新内容生效：从事件位置 #${policy.effective_from_seq ?? 0} 起，实时保存用户原话、可见答复、推理记录、工具调用与原始事件。每轮结束后再由 AI 整理成索引卡和原子条目；切换前的旧对话不会自动回填。` : '手动模式：可回选窗口里已有的轮次，手动勾选并标记后，后台依次保存完整原文、生成 AI 整理预览；没有勾选的轮次不自动入库。'),
           h('label', null, h('span', { className: 'dlx-label' }, '目标数据库（手动存档用此库；自动模式写入它）'), h('select', { className: 'dlx-select', value: targetId, onChange: (e) => changeTarget(e.target.value) }, h('option', { value: '' }, '选择数据库…'), dbs.map((db) => h('option', { key: db.id, value: db.id }, `${db.name} · ${db.code} · ${db.stats?.rounds ?? 0} 轮`)))),
-          policy?.mode === 'automatic' ? h('div', { className: 'dlx-sub' }, targetId ? `原文实时保存到 ${dbs.find((d) => d.id === targetId)?.name || '所选数据库'}。${!policy.ai_enabled ? 'AI 访问开关关闭：只保存原文，不调用模型整理。' : `每轮结束后会调用当前模型整理（会消耗该模型额度）。${policy.trust_mode ? '信任模式：整理结果先强制备份再自动写入。' : '非信任模式：整理结果先列在下面等待你确认，确认前不会写入知识条目。'}整理失败也不会丢失已保存的原文。`}` : '尚未选择自动归档目标，不会写入。') : null,
+          policy?.mode === 'automatic' ? h('div', { className: 'dlx-sub' }, targetId ? `原文实时保存到 ${dbs.find((d) => d.id === targetId)?.name || '所选数据库'}。${!policy.ai_enabled ? 'AI 访问开关关闭：只保存原文，不调用模型整理。' : `每轮结束后会调用当前模型整理（会消耗该模型额度）。${policy.trust_mode ? '信任模式：整理结果在整库备份保护下自动写入（按备份节奏复用或新建恢复点）。' : '非信任模式：整理结果先列在下面等待你确认，确认前不会写入知识条目。'}整理失败也不会丢失已保存的原文。`}` : '尚未选择自动归档目标，不会写入。') : null,
           executor ? h('div', { style: { display: 'grid', gap: 6, padding: '9px 10px', border: `1px solid ${C.border}`, borderRadius: 9 } },
             h('div', { className: 'dlx-row' }, h('label', { className: 'dlx-grow' }, h('span', { className: 'dlx-label' }, 'AI 筛选与整理由谁执行（全局设置）'), h('select', { className: 'dlx-select', 'aria-label': 'AI 整理执行方式', value: executor.setting, disabled: busy, onChange: (e) => changeExecutor(e.target.value) }, [['auto', '自动选择（优先子代理）'], ['subagent', '子代理（必须使用）'], ['direct', '主模型直连']].map(([mode, label]) => h('option', { key: mode, value: mode }, label)))), h(Chip, { kind: executor.effective === 'subagent' ? 'A' : executor.effective === 'unavailable' ? 'err' : '' }, `当前：${EXECUTOR_LABEL[executor.effective] || '待命'}`)),
             h('div', { className: 'dlx-cap' }, executorHint(executor))) : null),
@@ -236,7 +236,7 @@ window.__ModuleLoader__.load({
             ['failed', 'cancelled'].includes(j.status) ? h(Btn, { small: true, disabled: busy, onClick: () => retryJob(j.id) }, '重试') : null)))),
         pending.length ? h('div', { className: 'dlx-card', style: { marginTop: 12 } },
           h('div', { className: 'dlx-row' }, h('strong', { className: 'dlx-grow' }, `AI 正在等待你审阅 ${pending.length} 个写入`), pending.length > 1 ? h(Btn, { small: true, kind: 'primary', disabled: busy, onClick: () => setConfirmIds(pending.map((o) => o.id)) }, `查看全部差异并批量确认 ${pending.length} 项`) : null),
-          h('div', { className: 'dlx-cap', style: { marginTop: 4 } }, pending.length > 1 ? '可一次核对并确认整批；每项仍先独立备份，写入结果逐项列明。也可以只挑其中一条单独查看。' : '预览中的内容尚未写入；确认前会先强制生成整库备份。'),
+          h('div', { className: 'dlx-cap', style: { marginTop: 4 } }, pending.length > 1 ? '可一次核对并确认整批；写入前统一按备份节奏确保整库恢复点，写入结果逐项列明。也可以只挑其中一条单独查看。' : '预览中的内容尚未写入；确认写入前会按备份节奏复用已有恢复点或先生成整库快照。'),
           pending.map((o) => h('div', { key: o.id, className: 'dlx-row', style: { marginTop: 8 } }, h('div', { className: 'dlx-grow' }, h('div', null, o.summary), h('div', { className: 'dlx-cap' }, `${o.database_code || ''} · ${fmtTime(o.created_at)}`)), h(Btn, { small: true, onClick: () => setConfirmIds([o.id]) }, '查看差异并确认')))) : null,
         policy?.mode !== 'automatic' ? h('div', { className: 'dlx-card', style: { marginTop: 12, display: 'grid', gap: 9 } },
           h('div', { className: 'dlx-row' }, h('strong', { className: 'dlx-grow' }, '手动标记要保存的轮次'), h('span', { className: 'dlx-cap' }, `已选 ${selected.size} 轮`), h(Btn, { small: true, onClick: () => setSelected(new Set((sess?.rounds || []).map((r) => r.turn_no))) }, '全选'), h(Btn, { small: true, onClick: submit, kind: 'primary', disabled: busy || !selected.size || !targetId }, busy ? '提交中…' : '标记并交给 AI 保存')),
@@ -275,7 +275,7 @@ window.__ModuleLoader__.load({
       const load = useCallback(async () => { try { const d = await api('/catalog'); setCat(d); setError('') } catch (e) { setError(e.message) } }, [])
       useEffect(() => { load() }, [load])
       const allDbs = cat?.databases || []
-      const runSearch = useCallback(async (opts) => { setSearching(true); try { const o = opts || {}; const databaseId = o.databaseId !== undefined ? o.databaseId : sel?.kind === 'database' ? sel.id : ''; const query = o.q !== undefined ? o.q : q; const ch = o.channel !== undefined ? o.channel : channel; const params = new URLSearchParams({ q: query, channel: ch, limit: '80' }); if (databaseId) params.set('database_id', databaseId); else if (sel?.kind === 'folder') params.set('folder_id', sel.id); const d = await api('/search?' + params); setHits(d.hits || []) } catch (e) { setError(e.message) } finally { setSearching(false) } }, [q, channel, sel])
+      const runSearch = useCallback(async (opts) => { setSearching(true); setError(''); try { const o = opts || {}; const databaseId = o.databaseId !== undefined ? o.databaseId : sel?.kind === 'database' ? sel.id : ''; const query = o.q !== undefined ? o.q : q; const ch = o.channel !== undefined ? o.channel : channel; const params = new URLSearchParams({ q: query, channel: ch, limit: '80' }); if (databaseId) params.set('database_id', databaseId); else if (sel?.kind === 'folder') params.set('folder_id', sel.id); const d = await api('/search?' + params); setHits(d.hits || []) } catch (e) { setError(e.message) } finally { setSearching(false) } }, [q, channel, sel])
       useEffect(() => { if (cat) runSearch({ q: '', databaseId: sel?.kind === 'database' ? sel.id : '', channel: 'all' }) }, [cat, sel?.id])
       const openRecord = async (hit, nextLayers) => { try { const ls = nextLayers || layers; const d = await api(`/round?database_id=${encodeURIComponent(hit.database_id)}&round_id=${encodeURIComponent(hit.round_id || hit.id)}&layers=${encodeURIComponent(ls.join(','))}`); setRecord({ ...d, layers: ls, _database_id: hit.database_id }); if (!nextLayers) setLayers(ls) } catch (e) { setError(e.message) } }
       const changeLayers = (layer, on) => { const next = on ? [...new Set([...layers, layer])] : layers.filter((x) => x !== layer); setLayers(next); if (record) openRecord({ database_id: record._database_id, round_id: record.id }, next) }
@@ -364,7 +364,14 @@ window.__ModuleLoader__.load({
 
     function BackupPanel() {
       const [items, setItems] = useState([]); const [retentionMs, setRetentionMs] = useState(null); const [busy, setBusy] = useState(''); const [msg, setMsg] = useState({ text: '', error: false })
-      const load = async () => { try { const d = await api('/catalog'); setItems(d.backups || []); if (d.backup_retention_ms) setRetentionMs(d.backup_retention_ms) } catch (e) { setMsg({ text: e.message, error: true }) } }
+      const [policy, setPolicy] = useState({ mode: 'conversation', entry_batch: 20 })
+      const load = async () => {
+        try {
+          const d = await api('/catalog'); setItems(d.backups || [])
+          if (d.backup_retention_ms) setRetentionMs(d.backup_retention_ms)
+          if (d.backup_policy) setPolicy(d.backup_policy)
+        } catch (e) { setMsg({ text: e.message, error: true }) }
+      }
       useEffect(() => { load() }, [])
       // Keep an open panel in sync with the host's retention timer.
       useEffect(() => {
@@ -374,6 +381,15 @@ window.__ModuleLoader__.load({
         const timer = setTimeout(load, remaining > 0 ? Math.min(remaining + 250, 2147483647) : 60000)
         return () => clearTimeout(timer)
       }, [items, retentionMs])
+      const changePolicy = async (mode) => {
+        if (mode === policy.mode) return
+        setBusy('policy:' + mode)
+        try {
+          const d = await api('/backups/policy', { method: 'POST', body: { mode } })
+          setPolicy(d.backup_policy); setMsg({ text: d.message, error: false })
+        } catch (e) { setMsg({ text: e.message, error: true }) }
+        finally { setBusy('') }
+      }
       const restore = async (b) => {
         if (!window.confirm(`恢复备份 ${b.id}？当前数据库会另存一份 before-restore 文件，恢复后请刷新目录。`)) return
         setBusy('restore:' + b.id)
@@ -388,52 +404,146 @@ window.__ModuleLoader__.load({
         catch (e) { setMsg({ text: e.message, error: true }) }
         finally { setBusy('') }
       }
-      return h('div', { className: 'dlx-tabcontent' }, h('div', { className: 'dlx-row', style: { marginBottom: 10 } }, h('strong', { className: 'dlx-grow' }, '整库写入备份'), h(Btn, { small: true, disabled: !!busy, onClick: load }, '刷新')), h('div', { className: 'dlx-sub' }, '每次确认写入或信任模式自动写入前都会生成一份一致的完整 SQLite 备份，并保存 SHA-256。备份自创建起保留 24 小时，到期自动删除；也可以随时手动删除单个备份。恢复会先保留当前库文件，再校验并切换。删除只移除恢复点，不影响当前数据库或已经写入的内容。'), msg.text ? h(Message, { text: msg.text, error: msg.error }) : null, !items.length ? h('div', { className: 'dlx-sub', style: { marginTop: 12 } }, '还没有写入备份。') : h('div', { className: 'dlx-list', style: { marginTop: 12 } }, items.map((b) => h('div', { key: b.id, className: 'dlx-card dlx-row', style: { alignItems: 'flex-start' } }, h('div', { className: 'dlx-grow' }, h('div', { className: 'dlx-row' }, h(Chip, null, b.database_id), h(Chip, null, b.id), h('span', { className: 'dlx-cap' }, `创建：${fmtTime(b.created_at)}`), h('span', { className: 'dlx-cap' }, `到期自动删除：${fmtTime(b.expires_at ?? b.created_at + (retentionMs || 86400000))}`), h('span', { className: 'dlx-cap' }, fmtBytes(b.bytes))), h('div', null, b.reason), h('div', { className: 'dlx-cap dlx-mono', style: { wordBreak: 'break-all' } }, b.path), h('div', { className: 'dlx-cap dlx-mono' }, b.checksum || '')), h(Btn, { small: true, disabled: !!busy, onClick: () => restore(b) }, busy === 'restore:' + b.id ? '正在恢复…' : '恢复此备份'), h(Btn, { small: true, kind: 'danger', disabled: !!busy, onClick: () => remove(b) }, busy === 'delete:' + b.id ? '正在删除…' : '删除此备份')))))
+      const batch = policy.entry_batch || 20
+      return h('div', { className: 'dlx-tabcontent' },
+        h('div', { className: 'dlx-row', style: { marginBottom: 10 } }, h('strong', { className: 'dlx-grow' }, '整库写入备份'), h(Btn, { small: true, disabled: !!busy, onClick: load }, '刷新')),
+        h('div', { className: 'dlx-sub' }, '写入前按你选择的节奏生成一致的完整 SQLite 备份，并保存 SHA-256。默认每个对话在每个目标库只保留一份基线，不再每写一次就复制整个数据库。备份自创建起保留 24 小时，到期自动删除，也可手动删除或校验恢复。'),
+        h('div', { className: 'dlx-card', style: { marginTop: 12 } },
+          h('div', { className: 'dlx-row' }, h('strong', { className: 'dlx-grow' }, '备份节奏'), h('span', { className: 'dlx-cap' }, `当前：${policy.mode === 'entries' ? `每累计 ${batch} 条知识一份` : '每个对话一份'}`)),
+          h('div', { className: 'dlx-row', style: { marginTop: 10 } },
+            h(Btn, { small: true, kind: policy.mode === 'conversation' ? 'primary' : undefined, disabled: !!busy, onClick: () => changePolicy('conversation') }, busy === 'policy:conversation' ? '正在切换…' : '每个对话一份备份'),
+            h(Btn, { small: true, kind: policy.mode === 'entries' ? 'primary' : undefined, disabled: !!busy, onClick: () => changePolicy('entries') }, busy === 'policy:entries' ? '正在切换…' : `每 ${batch} 条知识一份备份`)),
+          h('div', { className: 'dlx-sub', style: { marginTop: 8 } }, policy.mode === 'entries'
+            ? `每份快照从零计数；由它保护的成功写入累计达到 ${batch} 条知识后，下一次写入前自动生成新快照。单次整理的多条知识仍作为一个原子操作写入；软归档不计入新增条数。`
+            : '同一对话在同一目标库的首笔写入前生成一份完整快照，之后继续写入复用这份基线，不再逐次复制。换一个对话或目标库时，首次写入仍会各自生成一份。'),
+          h('div', { className: 'dlx-cap', style: { marginTop: 6 } }, '切换只影响之后的写入，不会删除已有备份。复用的整库快照也包含同期其他对话的数据，恢复时会回到该快照时刻。')),
+        msg.text ? h(Message, { text: msg.text, error: msg.error }) : null,
+        !items.length ? h('div', { className: 'dlx-sub', style: { marginTop: 12 } }, '还没有写入备份。') : h('div', { className: 'dlx-list', style: { marginTop: 12 } }, items.map((b) => h('div', { key: b.id, className: 'dlx-card dlx-row', style: { alignItems: 'flex-start' } },
+          h('div', { className: 'dlx-grow' },
+            h('div', { className: 'dlx-row' }, h(Chip, null, b.database_id), h(Chip, null, b.id), h('span', { className: 'dlx-cap' }, `创建：${fmtTime(b.created_at)}`), h('span', { className: 'dlx-cap' }, `到期自动删除：${fmtTime(b.expires_at ?? b.created_at + (retentionMs || 86400000))}`), h('span', { className: 'dlx-cap' }, fmtBytes(b.bytes))),
+            h('div', null, b.reason),
+            h('div', { className: 'dlx-cap' }, `这份快照保护 ${b.usage?.operations ?? 0} 次成功写入${b.usage?.entries ? `，涉及 ${b.usage.entries} 条知识写入或更新` : ''}`),
+            h('div', { className: 'dlx-cap dlx-mono', style: { wordBreak: 'break-all' } }, b.path), h('div', { className: 'dlx-cap dlx-mono' }, b.checksum || '')),
+          h(Btn, { small: true, disabled: !!busy, onClick: () => restore(b) }, busy === 'restore:' + b.id ? '正在恢复…' : '恢复此备份'),
+          h(Btn, { small: true, kind: 'danger', disabled: !!busy, onClick: () => remove(b) }, busy === 'delete:' + b.id ? '正在删除…' : '删除此备份')))))
     }
 
-    function SessionsPanel({ onChanged }) {
-      const [rows, setRows] = useState([]); const [selected, setSelected] = useState(new Set()); const [preview, setPreview] = useState(null); const [risk, setRisk] = useState(null); const [busy, setBusy] = useState(''); const [msg, setMsg] = useState({ text: '', error: false }); const [loading, setLoading] = useState(true); const [dbs, setDbs] = useState([])
-      const load = async () => { setLoading(true); try { const d = await api('/sessions'); setRows(d.sessions || []); setMsg({ text: '', error: false }) } catch (e) { setMsg({ text: e.message, error: true }) } finally { setLoading(false) } }
-      useEffect(() => { load() }, [])
-      useEffect(() => { api('/catalog').then((d) => setDbs(d.databases || [])).catch(() => {}) }, [])
-      const act = async (label, fn, ok) => { setBusy(label); setMsg({ text: '', error: false }); try { const d = await fn(); if (ok) setMsg({ text: typeof ok === 'function' ? ok(d) : ok, error: d?.ok === false }); await load(); onChanged?.() } catch (e) { setMsg({ text: e.message, error: true }) } finally { setBusy('') } }
-      const requestDelete = async (row) => { await act('delete:' + row.id, () => api('/sessions/delete', { method: 'POST', body: { session_id: row.id, backup: true } }), (d) => { if (d.requires_acknowledgement) { setRisk({ row, risk: d.risk, choices: d.choices }); return '' } return d.message || '已删除。' }) }
-      const confirmDelete = async () => { const r = risk; setRisk(null); await act('ack:' + r.row.id, () => api('/sessions/delete', { method: 'POST', body: { session_id: r.row.id, acknowledged: true, backup: true } }), (d) => d.message || '已按你的明确确认删除。') }
-      const archiveFirst = async () => { const r = risk; if (!r.databaseId) { setMsg({ text: '请先选择要保存到的数据库。', error: true }); return } setRisk(null); setBusy('archive-first'); try { const s = await api('/session?session_id=' + encodeURIComponent(r.row.id)); const turns = (s.rounds || []).map((x) => x.turn_no); if (!turns.length) throw new Error('没有可归档的轮次：' + (s.error || '该会话没有真实用户轮次')); await api('/requests', { method: 'POST', body: { session_id: r.row.id, database_id: r.databaseId, turns, title: '删除前先保存全部轮次' } }); setMsg({ text: `已为「${r.row.title}」排队保存 ${turns.length} 轮。请打开该对话让 AI 处理其待办；成功录入并整理后再回来删除。未完成前不会自动删原生会话。`, error: false }); await load() } catch (e) { setMsg({ text: e.message, error: true }) } finally { setBusy('') } }
-      return h('div', { className: 'dlx-tabcontent' },
-        h('div', { className: 'dlx-row', style: { marginBottom: 10 } }, h('strong', { className: 'dlx-grow' }, '统一会话管理 · A/B 留存检查'), h('span', { className: 'dlx-cap' }, 'A = 曾成功录入逐语数据库（不等于没有新增内容）；B = 从未成功录入'), h(Btn, { small: true, onClick: load, disabled: !!busy || loading }, loading ? '正在核对留存量…' : '刷新原生会话列表')),
-        h('div', { className: 'dlx-sub' }, '红色/橙色提醒的会话绝不会混在批量清理里静默删除。DSH 原生归档、置顶、压缩或移动文件都不会让标签变成 A。'),
-        msg.text ? h(Message, { text: msg.text, error: msg.error }) : null,
-        loading && !rows.length ? h('div', { className: 'dlx-sub', style: { marginTop: 12 } }, '正在逐个读取原生会话与录入记录，核对 A/B 标签和新增内容，请稍候…') : null,
-        h('div', { className: 'dlx-row', style: { margin: '10px 0' } }, h(Btn, { disabled: !selected.size || !!busy, onClick: async () => { try { const d = await api('/sessions/batch-preview', { method: 'POST', body: { session_ids: [...selected] } }); setPreview(d) } catch (e) { setMsg({ text: e.message, error: true }) } } }, `检查所选（${selected.size}）`), preview ? h(Btn, { kind: 'primary', disabled: !preview.safe_ids.length || !!busy, onClick: () => act('batch', () => api('/sessions/batch-delete', { method: 'POST', body: { session_ids: preview.safe_ids, acknowledged_ids: [], backup: true } }), (d) => `批量报告：已清理 ${d.deleted} 个；警告未删除 ${d.blocked.length} 个。${d.blocked.length ? '请在列表中逐个确认。' : ''}`).then(() => setPreview(null)) }, `仅清理 ${preview.safe_ids.length} 个已安全留存项`) : null),
-        preview ? h('div', { className: 'dlx-card', style: { marginBottom: 10 } }, h('strong', null, '批量删除前分类预览'), h('div', { className: 'dlx-sub' }, preview.note), h('div', { className: 'dlx-row', style: { marginTop: 6 } }, h(Chip, { kind: 'ok' }, `可正常清理 ${preview.safe_ids.length}`), h(Chip, { kind: preview.blocked_ids.length ? 'err' : '' }, `需逐项提醒 ${preview.blocked_ids.length}`)), preview.blocked_ids.length ? h('div', { style: { marginTop: 6 } }, preview.items.filter((x) => x.risk.level !== 'safe').map((x) => h('div', { key: x.id, className: 'dlx-sub' }, `• ${rows.find((r) => r.id === x.id)?.title || x.id} — ${x.risk.code}：${x.risk.reason}`))) : null) : null,
-        h('div', { className: 'dlx-list' }, rows.map((r) => { const risk = r.risk; const kind = risk.level === 'safe' ? 'ok' : risk.level === 'new_content' ? 'B' : 'err'; return h('div', { key: r.id, className: 'dlx-card', style: { display: 'flex', gap: 10, alignItems: 'flex-start' } },
-          h('input', { type: 'checkbox', checked: selected.has(r.id), onChange: () => setSelected((old) => { const s = new Set(old); s.has(r.id) ? s.delete(r.id) : s.add(r.id); return s }), 'aria-label': `选择 ${r.title}` }),
-          h('div', { className: 'dlx-grow' }, h('div', { className: 'dlx-row' }, h(Chip, { kind: risk.label === 'A' ? 'A' : 'B', title: risk.label === 'A' ? '曾成功录入数据库' : '从未成功录入数据库' }, risk.label), h('strong', { className: 'dlx-grow' }, r.title), r.archived ? h(Chip, null, 'DSH 已归档') : null, r.pinned ? h(Chip, null, '已置顶') : null, r.running ? h(Chip, { kind: 'B' }, '运行中') : null, h(Chip, { kind: kind === 'ok' ? 'ok' : kind === 'B' ? 'B' : 'err' }, risk.level === 'safe' ? '已留存，无新增' : risk.level === 'never' ? '从未录入' : risk.level === 'new_content' ? '录入后有新内容' : '状态待确认')),
-            h('div', { className: 'dlx-sub' }, risk.reason), h('div', { className: 'dlx-cap' }, `${r.workspace} · ${fmtBytes(r.bytes)} · ${fmtTime(r.mtime)} · 最后录入 ${fmtTime(risk.last_saved_at)}${risk.last_saved_seq != null ? ` · 已到 #${risk.last_saved_seq}` : ''}${risk.last_seq != null ? ` · 当前活动 #${risk.last_seq}` : ''}`)),
-          h('div', { className: 'dlx-row', style: { justifyContent: 'flex-end', maxWidth: 250 } }, h(Btn, { small: true, onClick: () => act('manage', () => api('/sessions/manage', { method: 'POST', body: { session_id: r.id, action: r.pinned ? 'unpin' : 'pin' } }), '已更新置顶状态。') }, r.pinned ? '取消置顶' : '置顶'), h(Btn, { small: true, onClick: () => act('manage', () => api('/sessions/manage', { method: 'POST', body: { session_id: r.id, action: r.archived ? 'unarchive' : 'archive' } }), r.archived ? '已取消 DSH 归档；A/B 标签不变。' : '已交由 DSH 归档；A/B 标签不变。') }, r.archived ? '取消归档' : '归档'), h(Btn, { small: true, kind: 'danger', disabled: !!busy, onClick: () => requestDelete(r) }, '删除…'))) }),
-        risk ? h(Modal, { title: risk.risk.level === 'never' ? '该会话从未录入数据库' : risk.risk.level === 'new_content' ? '该会话录入后又有新内容' : '保存状态无法完全确认', onClose: () => setRisk(null) }, h('div', { className: 'dlx-list' },
-          h('div', { className: 'dlx-dangerbox' }, h('strong', null, risk.row.title), h('div', { className: 'dlx-sub', style: { marginTop: 4 } }, risk.risk.reason), h('div', { className: 'dlx-cap', style: { marginTop: 6 } }, `标签 ${risk.risk.label} · 对话活动位置 ${risk.risk.last_seq ?? '未知'} · 已成功保存到 ${risk.risk.last_saved_seq ?? '—'} · 原生 DSH 归档=${risk.row.archived ? '是' : '否'}（与数据库录入无关）`)),
-          h('div', { className: 'dlx-sub' }, '删除会移除 DSH 原生会话记录。逐语中以前成功保存的条目不会因此删除；但尚未保存的部分会随原生日志消失。请明确选择：'),
-          h('label', null, h('span', { className: 'dlx-label' }, '“先保存到数据库”的目标'), h('select', { className: 'dlx-select', value: risk.databaseId || '', onChange: (e) => setRisk({ ...risk, databaseId: e.target.value }) }, h('option', { value: '' }, dbs.length ? '选择目标数据库…' : '还没有可用数据库，请先到“数据库目录”创建'), dbs.map((d) => h('option', { key: d.id, value: d.id }, `${d.name} · ${d.code}`)))),
-          h('div', { className: 'dlx-row', style: { justifyContent: 'flex-end' } }, h(Btn, { onClick: () => setRisk(null) }, '取消删除'), h(Btn, { disabled: !!busy, onClick: archiveFirst }, '先保存到数据库（排队，稍后删）'), h(Btn, { kind: 'danger', disabled: !!busy, onClick: confirmDelete }, risk.risk.level === 'new_content' ? '仍只保留旧记录并删除' : '不保存仍然删除')))) : null))
-    }
-    function MaintenancePanel({ onChanged }) {
-      const [d, setD] = useState(null); const [busy, setBusy] = useState(''); const [msg, setMsg] = useState({ text: '', error: false })
-      const [days, setDays] = useState('0'); const [picked, setPicked] = useState(() => new Set())
-      const [sourceHome, setSourceHome] = useState(''); const [sourceName, setSourceName] = useState(''); const [sourceEndpoint, setSourceEndpoint] = useState('')
-      const load = useCallback(async () => { try { const r = await api('/maintenance'); setD(r); setDays(String(r.compression?.afterDays ?? 0)) } catch (e) { setMsg({ text: e.message, error: true }) } }, [])
-      useEffect(() => { load() }, [load])
-      const run = async (key, fn, text) => { setBusy(key); setMsg({ text: '', error: false }); try { const out = await fn(); setMsg({ text: typeof text === 'function' ? text(out) : text, error: false }); onChanged?.() } catch (e) { setMsg({ text: e.message, error: true }) } finally { setBusy(''); try { const r = await api('/maintenance'); setD(r) } catch {} } }
-      const toggle = (id) => setPicked((old) => { const next = new Set(old); if (next.has(id)) next.delete(id); else next.add(id); return next })
+    function SessionMaintenancePanel({ onChanged }) {
+      const [rows, setRows] = useState([])
+      const [d, setD] = useState(null)
+      const [selected, setSelected] = useState(() => new Set())
+      const [preview, setPreview] = useState(null)
+      const [risk, setRisk] = useState(null)
+      const [busy, setBusy] = useState('')
+      const [msg, setMsg] = useState({ text: '', error: false })
+      const [loading, setLoading] = useState(true)
+      const [dbs, setDbs] = useState([])
+      const [days, setDays] = useState('0')
+      const [sourceHome, setSourceHome] = useState('')
+      const [sourceName, setSourceName] = useState('')
+      const [sourceEndpoint, setSourceEndpoint] = useState('')
+
+      // One host inventory call lists storage once and returns the session list,
+      // A/B labels and maintenance state from the same snapshot. No mutation
+      // runs implicitly from a render.
+      const refresh = useCallback(async ({ initial = false } = {}) => {
+        if (initial) setLoading(true)
+        try {
+          const inventory = await api('/inventory')
+          const maintenance = inventory.maintenance
+          const nextRows = inventory.sessions || []
+          setRows(nextRows); setD(maintenance); setDays(String(maintenance.compression?.afterDays ?? 0))
+          const ids = new Set(nextRows.map((r) => r.id))
+          setSelected((old) => {
+            const next = new Set([...old].filter((id) => ids.has(id)))
+            return next.size === old.size ? old : next
+          })
+          return true
+        } catch (e) {
+          setMsg({ text: e.message, error: true })
+          return false
+        } finally {
+          if (initial) setLoading(false)
+        }
+      }, [])
+      useEffect(() => { refresh({ initial: true }) }, [refresh])
+      useEffect(() => { api('/catalog').then((x) => setDbs(x.databases || [])).catch(() => {}) }, [])
+
+      const run = async (label, fn, ok) => {
+        setBusy(label); setMsg({ text: '', error: false }); setPreview(null)
+        try {
+          const out = await fn()
+          if (ok !== undefined) setMsg({ text: typeof ok === 'function' ? ok(out) : ok, error: out?.ok === false })
+          await refresh(); onChanged?.()
+          return out
+        } catch (e) {
+          setMsg({ text: e.message, error: true })
+        } finally {
+          setBusy('')
+        }
+      }
+      const manualRefresh = async () => {
+        setMsg({ text: '', error: false }); setPreview(null); await refresh({ initial: true })
+      }
+      const toggle = (id) => {
+        setPreview(null)
+        setSelected((old) => { const next = new Set(old); next.has(id) ? next.delete(id) : next.add(id); return next })
+      }
+
+      const requestDelete = async (row) => {
+        await run('delete:' + row.id, () => api('/sessions/delete', { method: 'POST', body: { session_id: row.id, backup: true } }), (out) => {
+          if (out.requires_acknowledgement) { setRisk({ row, risk: out.risk, choices: out.choices }); return '' }
+          return out.message || '已删除。'
+        })
+      }
+      const confirmDelete = async () => {
+        const r = risk; setRisk(null)
+        await run('ack:' + r.row.id, () => api('/sessions/delete', { method: 'POST', body: { session_id: r.row.id, acknowledged: true, backup: true } }), (out) => out.message || '已按你的明确确认删除。')
+      }
+      const archiveFirst = async () => {
+        const r = risk
+        if (!r.databaseId) { setMsg({ text: '请先选择要保存到的数据库。', error: true }); return }
+        setRisk(null); setPreview(null); setBusy('archive-first'); setMsg({ text: '', error: false })
+        try {
+          const s = await api('/session?session_id=' + encodeURIComponent(r.row.id))
+          const turns = (s.rounds || []).map((x) => x.turn_no)
+          if (!turns.length) throw new Error('没有可归档的轮次：' + (s.error || '该会话没有真实用户轮次'))
+          await api('/requests', { method: 'POST', body: { session_id: r.row.id, database_id: r.databaseId, turns, title: '删除前先保存全部轮次' } })
+          setMsg({ text: `已为「${r.row.title}」排队保存 ${turns.length} 轮。请打开该对话让 AI 处理其待办；成功录入并整理后再回来删除。未完成前不会自动删原生会话。`, error: false })
+          await refresh(); onChanged?.()
+        } catch (e) {
+          setMsg({ text: e.message, error: true })
+        } finally {
+          setBusy('')
+        }
+      }
+      const inspectSelected = async () => {
+        setBusy('preview'); setMsg({ text: '', error: false }); setPreview(null)
+        try {
+          const out = await api('/sessions/batch-preview', { method: 'POST', body: { session_ids: [...selected] } })
+          setPreview(out)
+        } catch (e) {
+          setMsg({ text: e.message, error: true })
+        } finally {
+          setBusy('')
+        }
+      }
+
       const download = async () => {
         setBusy('export'); setMsg({ text: '', error: false })
         try {
-          const r = await api('/maintenance/export', { method: 'POST', body: { session_ids: [...picked] } })
-          const raw = atob(r.archive); const bytes = new Uint8Array(raw.length); for (let i = 0; i < raw.length; i++) bytes[i] = raw.charCodeAt(i)
-          const url = URL.createObjectURL(new Blob([bytes], { type: 'application/gzip' })); const a = document.createElement('a'); a.href = url; a.download = r.filename || 'dsh-conversations.dsh-chat.gz'; document.body.appendChild(a); a.click(); a.remove(); setTimeout(() => URL.revokeObjectURL(url), 30000)
+          const r = await api('/maintenance/export', { method: 'POST', body: { session_ids: [...selected] } })
+          const raw = atob(r.archive); const bytes = new Uint8Array(raw.length)
+          for (let i = 0; i < raw.length; i++) bytes[i] = raw.charCodeAt(i)
+          const url = URL.createObjectURL(new Blob([bytes], { type: 'application/gzip' }))
+          const a = document.createElement('a'); a.href = url; a.download = r.filename || 'dsh-conversations.dsh-chat.gz'
+          document.body.appendChild(a); a.click(); a.remove(); setTimeout(() => URL.revokeObjectURL(url), 30000)
           setMsg({ text: `已生成 ${r.filename}（${fmtBytes(r.bytes)}）。文件只包含所选本地会话的历史、附件与元数据，不包含逐语数据库。`, error: false })
-        } catch (e) { setMsg({ text: e.message, error: true }) } finally { setBusy('') }
+        } catch (e) {
+          setMsg({ text: e.message, error: true })
+        } finally {
+          setBusy('')
+        }
       }
       const upload = async (e) => {
         const file = e.target.files?.[0]; e.target.value = ''; if (!file) return
@@ -441,40 +551,92 @@ window.__ModuleLoader__.load({
         setBusy('import'); setMsg({ text: '', error: false })
         try {
           if (file.size > 64 * 1024 * 1024) throw new Error('会话包须不超过 64 MiB；请分批导出')
-          const buf = new Uint8Array(await file.arrayBuffer()); let binary = ''; for (let i = 0; i < buf.length; i += 0x8000) binary += String.fromCharCode(...buf.subarray(i, i + 0x8000))
+          const buf = new Uint8Array(await file.arrayBuffer()); let binary = ''
+          for (let i = 0; i < buf.length; i += 0x8000) binary += String.fromCharCode(...buf.subarray(i, i + 0x8000))
           const r = await api('/maintenance/import', { method: 'POST', body: { archive: btoa(binary) } })
           setMsg({ text: `已导入 ${r.imported?.length ?? 0} 条会话：${(r.imported || []).join('、')}`, error: false })
-        } catch (e2) { setMsg({ text: e2.message, error: true }) } finally { setBusy(''); try { const r = await api('/maintenance'); setD(r) } catch {} }
+        } catch (e2) {
+          setMsg({ text: e2.message, error: true })
+        } finally {
+          setBusy(''); await refresh(); onChanged?.()
+        }
       }
-      if (!d) return h('div', { className: 'dlx-list dlx-tabcontent' }, h(Message, { text: msg.text || '正在读取存储维护状态…', error: msg.error }))
-      const local = d.local || []; const last = d.compression?.lastRun
+
+      if (!d && !rows.length) return h('div', { className: 'dlx-list dlx-tabcontent' }, h(Message, { text: msg.text || '正在盘点会话目录与存储状态…', error: msg.error }))
+
+      const storeById = new Map((d?.local || []).map((r) => [r.id, r]))
+      const needsAttention = rows.filter((r) => r.risk?.level !== 'safe').length
+      const compressedCount = rows.filter((r) => (storeById.get(r.id) || r).compressed === true).length
+      const last = d?.compression?.lastRun
+
       return h('div', { className: 'dlx-list dlx-tabcontent' },
-        h('div', { className: 'dlx-row' }, h('strong', { className: 'dlx-grow' }, '存储、迁移与重启 · 已内置'), h(Btn, { small: true, disabled: !!busy, onClick: load }, '刷新状态')),
-        h(Message, msg),
-        h('div', { className: 'dlx-card dlx-list' },
+        h('div', { className: 'dlx-row' }, h('strong', { className: 'dlx-grow', style: { fontSize: 16 } }, '会话管理与存储维护'), h(Btn, { small: true, disabled: !!busy || loading, onClick: manualRefresh }, loading ? '正在刷新…' : '刷新会话与存储状态')),
+        h('div', { className: 'dlx-sub' }, '在一个列表里管理 DSH 原生会话：留存提醒、置顶、归档、删除、压缩、解压与跨设备导出。红色/橙色提醒的会话绝不会混在批量清理里静默删除。'),
+        h('div', { className: 'dlx-cap' }, 'A = 曾成功录入逐语数据库（不等于没有新增内容）；B = 从未成功录入。DSH 原生归档、置顶、压缩或移动文件都不会让标签变成 A。'),
+        h('div', { className: 'dlx-row', style: { margin: '8px 0' } },
+          h(Chip, null, `本地会话 ${rows.length} 条`),
+          h(Chip, { kind: needsAttention ? 'B' : 'ok' }, `需留意留存 ${needsAttention} 条`),
+          h(Chip, { kind: compressedCount ? 'ok' : '' }, `已压缩 ${compressedCount} 条`),
+          h(Chip, null, `已选 ${selected.size} 条`)),
+        msg.text ? h(Message, { text: msg.text, error: msg.error }) : null,
+        loading && !rows.length ? h('div', { className: 'dlx-sub', style: { marginTop: 12 } }, '正在核对会话目录、录入记录与压缩状态，请稍候…') : null,
+        h('div', { className: 'dlx-row', style: { margin: '10px 0' } },
+          h(Btn, { disabled: !selected.size || !!busy, onClick: inspectSelected }, busy === 'preview' ? '正在检查…' : `检查所选留存（${selected.size}）`),
+          preview ? h(Btn, { kind: 'primary', disabled: !preview.safe_ids.length || !!busy, onClick: () => run('batch', () => api('/sessions/batch-delete', { method: 'POST', body: { session_ids: preview.safe_ids, acknowledged_ids: [], backup: true } }), (out) => `批量报告：已清理 ${out.deleted} 个；警告未删除 ${out.blocked.length} 个。${out.blocked.length ? '请在列表中逐个确认。' : ''}`) }, `仅清理 ${preview.safe_ids.length} 个已安全留存项`) : null,
+          h(Btn, { disabled: !!busy || !selected.size, onClick: download }, busy === 'export' ? '打包中…' : `导出所选 ${selected.size} 条为 .dsh-chat.gz`),
+          selected.size ? h(Btn, { small: true, disabled: !!busy, onClick: () => { setSelected(new Set()); setPreview(null) } }, '清空选择') : null),
+        preview ? h('div', { className: 'dlx-card', style: { marginBottom: 10 } }, h('strong', null, '批量删除前分类预览'), h('div', { className: 'dlx-sub' }, preview.note), h('div', { className: 'dlx-row', style: { marginTop: 6 } }, h(Chip, { kind: 'ok' }, `可正常清理 ${preview.safe_ids.length}`), h(Chip, { kind: preview.blocked_ids.length ? 'err' : '' }, `需逐项提醒 ${preview.blocked_ids.length}`)), preview.blocked_ids.length ? h('div', { style: { marginTop: 6 } }, preview.items.filter((x) => x.risk.level !== 'safe').map((x) => h('div', { key: x.id, className: 'dlx-sub' }, `• ${rows.find((r) => r.id === x.id)?.title || x.id} — ${x.risk.code}：${x.risk.reason}`))) : null) : null,
+        !loading && !rows.length ? h('div', { className: 'dlx-sub' }, '当前数据目录没有可显示的本地会话。') : null,
+        h('div', { className: 'dlx-list' }, rows.map((r) => {
+          const risk = r.risk
+          const kind = risk.level === 'safe' ? 'ok' : risk.level === 'new_content' ? 'B' : 'err'
+          const store = storeById.get(r.id) || r
+          const compressed = store.compressed === true
+          const missing = store.missing === true
+          const storageBusy = busy === 'act:' + r.id
+          return h('div', { key: r.id, className: 'dlx-card', style: { display: 'flex', gap: 10, alignItems: 'flex-start', flexWrap: 'wrap' } },
+            h('input', { type: 'checkbox', checked: selected.has(r.id), disabled: !!busy, onChange: () => toggle(r.id), 'aria-label': `选择 ${r.title}`, title: '选中后可检查留存或导出迁移包', style: { marginTop: 4 } }),
+            h('div', { className: 'dlx-grow', style: { flexBasis: 260 } },
+              h('div', { className: 'dlx-row' },
+                h(Chip, { kind: risk.label === 'A' ? 'A' : 'B', title: risk.label === 'A' ? '曾成功录入数据库' : '从未成功录入数据库' }, risk.label),
+                h('strong', { style: { overflowWrap: 'anywhere' } }, r.title),
+                r.archived ? h(Chip, null, 'DSH 已归档') : null,
+                r.pinned ? h(Chip, null, '已置顶') : null,
+                r.running ? h(Chip, { kind: 'B' }, '运行中') : null,
+                compressed ? h(Chip, { kind: 'ok' }, '已压缩') : h(Chip, null, '原始存储'),
+                missing ? h(Chip, { kind: 'err' }, '索引残项') : null,
+                h(Chip, { kind }, risk.level === 'safe' ? '已留存，无新增' : risk.level === 'never' ? '从未录入' : risk.level === 'new_content' ? '录入后有新内容' : '状态待确认')),
+              h('div', { className: 'dlx-sub' }, risk.reason),
+              h('div', { className: 'dlx-cap' }, `${r.workspace || '未归工作区'} · ${fmtBytes(r.bytes)} · ${fmtTime(r.mtime)} · 最后录入 ${fmtTime(risk.last_saved_at)}${risk.last_saved_seq != null ? ` · 已到 #${risk.last_saved_seq}` : ''}${risk.last_seq != null ? ` · 当前活动 #${risk.last_seq}` : ''}`)),
+            h('div', { className: 'dlx-row', style: { justifyContent: 'flex-end', maxWidth: 340 } },
+              missing ? null : compressed
+                ? h(Btn, { small: true, disabled: !!busy, onClick: () => { if (window.confirm(`解压「${r.title}」回原始会话文件？`)) run('act:' + r.id, () => api('/maintenance/action', { method: 'POST', body: { session_id: r.id, action: 'decompress' } }), '已解压回原始存储。') } }, storageBusy ? '解压中…' : '解压')
+                : h(Btn, { small: true, disabled: !!busy || r.running || r.pinned, title: r.running ? '运行中的会话不可压缩' : r.pinned ? '置顶会话受保护，请先取消置顶' : '压缩前由宿主获取写所有权并核对修订', onClick: () => { if (window.confirm(`压缩「${r.title}」？\n\n将打包事件流并删除可重建的投影缓存；若没有可节省空间则保持原样。置顶和运行中的会话不可压缩。`)) run('act:' + r.id, () => api('/maintenance/action', { method: 'POST', body: { session_id: r.id, action: 'compress' } }), (x) => x.skipped === 'noSpaceSaved' ? '该会话压缩收益不足，已跳过并维持原样。' : x.alreadyCompressed ? '该会话已经压缩。' : `压缩完成，节省 ${fmtBytes(x.savedBytes || 0)}。`) } }, storageBusy ? '压缩中…' : '压缩记录'),
+              h(Btn, { small: true, disabled: !!busy, onClick: () => run('manage', () => api('/sessions/manage', { method: 'POST', body: { session_id: r.id, action: r.pinned ? 'unpin' : 'pin' } }), '已更新置顶状态。') }, r.pinned ? '取消置顶' : '置顶'),
+              h(Btn, { small: true, disabled: !!busy, onClick: () => run('manage', () => api('/sessions/manage', { method: 'POST', body: { session_id: r.id, action: r.archived ? 'unarchive' : 'archive' } }), r.archived ? '已取消 DSH 归档；A/B 标签不变。' : '已交由 DSH 归档；A/B 标签不变。') }, r.archived ? '取消归档' : '归档'),
+              h(Btn, { small: true, kind: 'danger', disabled: !!busy, onClick: () => requestDelete(r) }, '删除…')))
+        })),
+        d ? h('div', { className: 'dlx-card dlx-list', style: { marginTop: 12 } },
           h('strong', null, '自动压缩旧会话'), h('div', { className: 'dlx-sub' }, '超过指定天数未活跃、未置顶且未运行的本地会话会剥离可重建缓存并压缩留存；0 关闭。当前页每 60 秒检查一次，只处理符合保护条件的记录。'),
           h('div', { className: 'dlx-row' }, h('label', null, '不活跃天数'), h('input', { className: 'dlx-input', style: { width: 100 }, type: 'number', min: 0, max: 36500, step: 1, value: days, onChange: (e) => setDays(e.target.value), 'aria-label': '自动压缩不活跃天数' }), h(Btn, { disabled: !!busy || days === '' || !Number.isInteger(Number(days)), onClick: () => run('save-days', () => api('/maintenance/compression', { method: 'POST', body: { after_days: Number(days) } }), (r) => r.afterDays === 0 ? '自动压缩已关闭。' : `已设置：${r.afterDays} 天未活跃自动压缩。`) }, '保存设置'), h(Btn, { disabled: !!busy, onClick: () => run('run-days', () => api('/maintenance/compression/run', { method: 'POST', body: {} }), (r) => `本轮完成：压缩 ${r.compressed} 条，跳过 ${r.skipped} 条，失败 ${r.errors?.length ?? 0} 条。${(r.errors || []).map((x) => `\n${x.sessionId}: ${x.error}`).join('')}`) }, '立即检查并压缩')),
-          last ? h('div', { className: 'dlx-cap' }, `上次自动运行：${fmtTime(last.at)} · 压缩 ${last.compressed} · 跳过 ${last.skipped} · 失败 ${last.errors?.length ?? 0}`) : h('div', { className: 'dlx-cap' }, '本次宿主启动后尚未运行自动压缩。')),
-        h('div', { className: 'dlx-card dlx-list' },
-          h('div', { className: 'dlx-row' }, h('strong', { className: 'dlx-grow' }, `本地会话 · ${local.length} 条`), h('span', { className: 'dlx-cap' }, `已选 ${picked.size} 条用于导出`)),
-          h('div', { className: 'dlx-sub' }, '压缩不改变 A/B 标签。解压会写回原生日志；若压缩后又有新内容，请先确认是否需要导出或留档。'),
-          local.length === 0 ? h('div', { className: 'dlx-sub' }, '当前数据目录没有可显示的本地会话。') : local.map((r) => h('div', { key: r.id, className: 'dlx-row', style: { alignItems: 'flex-start', padding: '8px 0', borderTop: `1px solid ${C.border}` } },
-            h('input', { type: 'checkbox', 'aria-label': `选择导出 ${r.title}`, disabled: r.missing, checked: picked.has(r.id), onChange: () => toggle(r.id) }),
-            h('div', { className: 'dlx-grow' }, h('div', { style: { fontWeight: 650, overflowWrap: 'anywhere' } }, r.title), h('div', { className: 'dlx-cap' }, `${fmtBytes(r.bytes)} · ${fmtTime(r.mtime)} · ${r.workspace || '未归工作区'}${r.missing ? ' · 索引残项' : ''}`), h('div', { className: 'dlx-row', style: { marginTop: 4 } }, r.compressed ? h(Chip, { kind: 'ok' }, '已压缩') : h(Chip, null, '原始存储'), r.running ? h(Chip, { kind: 'A' }, '运行中') : null, r.pinned ? h(Chip, null, '置顶保护') : null, r.archived ? h(Chip, null, '已归档') : null)),
-            r.missing ? null : r.compressed ? h(Btn, { small: true, disabled: !!busy, onClick: () => { if (window.confirm(`解压「${r.title}」回原始会话文件？`)) run('act:' + r.id, () => api('/maintenance/action', { method: 'POST', body: { session_id: r.id, action: 'decompress' } }), '已解压回原始存储。') } }, '解压') : h(Btn, { small: true, disabled: !!busy || r.running || r.pinned, title: r.running ? '运行中的会话不可压缩' : r.pinned ? '置顶会话受保护，请先取消置顶' : '压缩前由宿主获取写所有权并核对修订', onClick: () => { if (window.confirm(`压缩「${r.title}」？\\n\\n将打包事件流并删除可重建的投影缓存；若没有可节省空间则保持原样。置顶和运行中的会话不可压缩。`)) run('act:' + r.id, () => api('/maintenance/action', { method: 'POST', body: { session_id: r.id, action: 'compress' } }), (x) => x.skipped === 'noSpaceSaved' ? '该会话压缩收益不足，已跳过并维持原样。' : x.alreadyCompressed ? '该会话已经压缩。' : `压缩完成，节省 ${fmtBytes(x.savedBytes || 0)}。`) } }, '压缩记录')))),
-        h('div', { className: 'dlx-card dlx-list' }, h('strong', null, '跨设备迁移包'), h('div', { className: 'dlx-sub' }, '导出选中会话为 .dsh-chat.gz（最多 1000 条、压缩前不超过 64 MiB）；在新环境用下方入口导入。仅迁移 DSH 原生会话，不迁移逐语数据库。'),
-          h('div', { className: 'dlx-row' }, h(Btn, { disabled: !!busy || !picked.size, onClick: download }, busy === 'export' ? '打包中…' : `导出所选 ${picked.size} 条为 .dsh-chat.gz`), h('label', { className: 'dlx-btn sm', style: { cursor: busy ? 'default' : 'pointer' } }, '导入会话包…', h('input', { type: 'file', accept: '.gz,.dsh-chat.gz,application/gzip', disabled: !!busy, style: { display: 'none' }, onChange: upload }))),
-          h('div', { className: 'dlx-cap' }, '导入前请备份当前 DSH 数据目录。迁移包恢复历史、附件及置顶/归档状态，不覆盖逐语数据库里的已有条目。')),
-        h('div', { className: 'dlx-card dlx-list' }, h('strong', null, '其他本地 DSH 来源'), h('div', { className: 'dlx-sub' }, '登记另一个本地 DSH 数据目录用于只读盘点；填写该目录所属宿主的本机地址并通过校验后可连接。逐语不会把未验证的远端删除混入本地留存安全批。'),
-          h('div', { className: 'dlx-row' }, h('input', { className: 'dlx-input dlx-grow', placeholder: 'DSH 数据目录绝对路径（含 sessions）', value: sourceHome, onChange: (e) => setSourceHome(e.target.value) }), h('input', { className: 'dlx-input', style: { width: 180 }, placeholder: '显示名称（可选）', value: sourceName, onChange: (e) => setSourceName(e.target.value) })), h('div', { className: 'dlx-row' }, h('input', { className: 'dlx-input dlx-grow', placeholder: '本机宿主地址（可选）http://localhost:端口/', value: sourceEndpoint, onChange: (e) => setSourceEndpoint(e.target.value) }), h(Btn, { disabled: !!busy || !sourceHome.trim(), onClick: () => run('add-source', () => api('/maintenance/sources', { method: 'POST', body: { action: 'add', home: sourceHome.trim(), name: sourceName.trim(), endpoint: sourceEndpoint.trim() } }), '来源已登记。').then(() => { setSourceHome(''); setSourceName(''); setSourceEndpoint('') }) }, '登记来源')),
+          last ? h('div', { className: 'dlx-cap' }, `上次自动运行：${fmtTime(last.at)} · 压缩 ${last.compressed} · 跳过 ${last.skipped} · 失败 ${last.errors?.length ?? 0}`) : h('div', { className: 'dlx-cap' }, '本次宿主启动后尚未运行自动压缩。')) : null,
+        d ? h('div', { className: 'dlx-card dlx-list', style: { marginTop: 12 } }, h('strong', null, '跨设备迁移包'), h('div', { className: 'dlx-sub' }, '在上方会话列表勾选要迁移的会话，再点“导出所选…”。导出为 .dsh-chat.gz（最多 1000 条、压缩前不超过 64 MiB）；在新环境用下方入口导入。仅迁移 DSH 原生会话，不迁移逐语数据库。'),
+          h('div', { className: 'dlx-row' }, h('label', { className: 'dlx-btn', style: { cursor: busy ? 'default' : 'pointer' } }, busy === 'import' ? '正在导入…' : '选择会话包并导入…', h('input', { type: 'file', accept: '.gz,.dsh-chat.gz,application/gzip', disabled: !!busy, style: { display: 'none' }, onChange: upload }))),
+          h('div', { className: 'dlx-cap' }, '导入前请备份当前 DSH 数据目录。迁移包恢复历史、附件及置顶/归档状态，不覆盖逐语数据库里的已有条目。')) : null,
+        d ? h('div', { className: 'dlx-card dlx-list', style: { marginTop: 12 } }, h('strong', null, '其他本地 DSH 来源'), h('div', { className: 'dlx-sub' }, '登记另一个本地 DSH 数据目录用于只读盘点；填写该目录所属宿主的本机地址并通过校验后可连接。逐语不会把未验证的远端删除混入本地留存安全批。'),
+          h('div', { className: 'dlx-row' }, h('input', { className: 'dlx-input dlx-grow', placeholder: 'DSH 数据目录绝对路径（含 sessions）', value: sourceHome, onChange: (e) => setSourceHome(e.target.value) }), h('input', { className: 'dlx-input', style: { width: 180 }, placeholder: '显示名称（可选）', value: sourceName, onChange: (e) => setSourceName(e.target.value) })), h('div', { className: 'dlx-row' }, h('input', { className: 'dlx-input dlx-grow', placeholder: '本机宿主地址（可选）http://localhost:端口/', value: sourceEndpoint, onChange: (e) => setSourceEndpoint(e.target.value) }), h(Btn, { disabled: !!busy || !sourceHome.trim(), onClick: () => run('add-source', () => api('/maintenance/sources', { method: 'POST', body: { action: 'add', home: sourceHome.trim(), name: sourceName.trim(), endpoint: sourceEndpoint.trim() } }), '来源已登记。').then((ok) => { if (ok) { setSourceHome(''); setSourceName(''); setSourceEndpoint('') } }) }, '登记来源')),
           (d.remote?.sources || []).map((s) => h('div', { key: s.id, className: 'dlx-row', style: { padding: '7px 0', borderTop: `1px solid ${C.border}` } }, h(Chip, { kind: s.error ? 'err' : s.connected ? 'ok' : '' }, s.error ? '读取失败' : s.connected ? '已连接' : '只读盘点'), h('div', { className: 'dlx-grow' }, h('strong', null, s.name), h('div', { className: 'dlx-cap', style: { overflowWrap: 'anywhere' } }, s.home), s.error ? h('div', { className: 'dlx-cap', style: { color: C.error } }, s.error) : null), h(Btn, { small: true, kind: 'danger', disabled: !!busy, onClick: () => { if (window.confirm(`移除来源「${s.name}」？只移除登记，不删除任何文件。`)) run('remove-source', () => api('/maintenance/sources', { method: 'POST', body: { action: 'remove', source_id: s.id } }), '来源登记已移除。') } }, '移除登记')),
           (d.remote?.sources || []).length === 0 ? h('div', { className: 'dlx-cap' }, '尚未登记其他来源。') : null,
           (d.remote?.sessions || []).slice(0, 100).map((r) => h('div', { key: r.key, className: 'dlx-row', style: { padding: '6px 0', borderTop: `1px solid ${C.border}` } }, h(Chip, { kind: r.readOnly ? '' : 'ok' }, r.sourceName || '远端'), h('div', { className: 'dlx-grow' }, r.title || r.id), h('span', { className: 'dlx-cap' }, `${fmtBytes(r.bytes)}${r.compressed ? ' · 已压缩' : ''}${r.archived ? ' · 已归档' : ''}`))),
-          h('div', { className: 'dlx-cap' }, '多来源的异地主机删除/压缩转发不在本版安全批范围内；本版只统一盘点，所有本地压缩、解压、导出与导入均已独立可用。')),
-        h('div', { className: 'dlx-card dlx-list' }, h('strong', null, '桌面重启辅助'), h('div', { className: 'dlx-sub' }, d.restart.supported ? `当前环境支持：先走宿主优雅关闭并保存会话，再由独立进程拉起桌面。当前运行中会话 ${d.restart.running} 个。` : '当前宿主未以受支持的 Windows 桌面形态运行，无法自动重启；可手动从桌面重开。'),
-          d.restart.supported ? h(Btn, { disabled: !!busy || d.restart.restarting, onClick: () => { if (window.confirm('确认重启 DSH 桌面？\n\n请先保存未提交的工作并等待当前回答结束。重启期间页面会暂时断开。')) run('restart', () => api('/maintenance/restart', { method: 'POST', body: {} }), '已请求优雅重启；页面断开属于预期行为，桌面会自动重新打开。') } }, d.restart.restarting ? '正在重启…' : '优雅重启 DSH') : h(Chip, null, '当前环境不支持自动重启'))))
+          h('div', { className: 'dlx-cap' }, '多来源的异地主机删除/压缩转发不在本版安全批范围内；本版只统一盘点，所有本地压缩、解压、导出与导入均已独立可用。'))) : null,
+        d ? h('div', { className: 'dlx-card dlx-list', style: { marginTop: 12 } }, h('strong', null, '桌面重启辅助'), h('div', { className: 'dlx-sub' }, d.restart.supported ? `当前环境支持：先走宿主优雅关闭并保存会话，再由独立进程拉起桌面。当前运行中会话 ${d.restart.running} 个。` : '当前宿主未以受支持的 Windows 桌面形态运行，无法自动重启；可手动从桌面重开。'),
+          d.restart.supported ? h(Btn, { disabled: !!busy || d.restart.restarting, onClick: () => { if (window.confirm('确认重启 DSH 桌面？\n\n请先保存未提交的工作并等待当前回答结束。重启期间页面会暂时断开。')) run('restart', () => api('/maintenance/restart', { method: 'POST', body: {} }), '已请求优雅重启；页面断开属于预期行为，桌面会自动重新打开。') } }, d.restart.restarting ? '正在重启…' : '优雅重启 DSH') : h(Chip, null, '当前环境不支持自动重启')) : null,
+        risk ? h(Modal, { title: risk.risk.level === 'never' ? '该会话从未录入数据库' : risk.risk.level === 'new_content' ? '该会话录入后又有新内容' : '保存状态无法完全确认', onClose: () => setRisk(null) }, h('div', { className: 'dlx-list' },
+          h('div', { className: 'dlx-dangerbox' }, h('strong', null, risk.row.title), h('div', { className: 'dlx-sub', style: { marginTop: 4 } }, risk.risk.reason), h('div', { className: 'dlx-cap', style: { marginTop: 6 } }, `标签 ${risk.risk.label} · 对话活动位置 ${risk.risk.last_seq ?? '未知'} · 已成功保存到 ${risk.risk.last_saved_seq ?? '—'} · 原生 DSH 归档=${risk.row.archived ? '是' : '否'}（与数据库录入无关）`)),
+          h('div', { className: 'dlx-sub' }, '删除会移除 DSH 原生会话记录。逐语中以前成功保存的条目不会因此删除；但尚未保存的部分会随原生日志消失。请明确选择：'),
+          h('label', null, h('span', { className: 'dlx-label' }, '“先保存到数据库”的目标'), h('select', { className: 'dlx-select', value: risk.databaseId || '', onChange: (e) => setRisk({ ...risk, databaseId: e.target.value }) }, h('option', { value: '' }, dbs.length ? '选择目标数据库…' : '还没有可用数据库，请先到“数据库目录”创建'), dbs.map((db) => h('option', { key: db.id, value: db.id }, `${db.name} · ${db.code}`)))),
+          h('div', { className: 'dlx-row', style: { justifyContent: 'flex-end' } }, h(Btn, { onClick: () => setRisk(null) }, '取消删除'), h(Btn, { disabled: !!busy, onClick: archiveFirst }, '先保存到数据库（排队，稍后删）'), h(Btn, { kind: 'danger', disabled: !!busy, onClick: confirmDelete }, risk.risk.level === 'new_content' ? '仍只保留旧记录并删除' : '不保存仍然删除')))) : null)
     }
-
     function CurationPanel({ onChanged }) {
       const [runs, setRuns] = useState([]); const [dbs, setDbs] = useState([]); const [sessions, setSessions] = useState([])
       const [selected, setSelected] = useState(new Set()); const [targetId, setTargetId] = useState(''); const [goal, setGoal] = useState('')
@@ -501,18 +663,26 @@ window.__ModuleLoader__.load({
           setMsg({ text: d.message, error: false }); setSelected(new Set()); await loadRuns()
         } catch (e) { setMsg({ text: e.message, error: true }) } finally { setBusy('') }
       }
+      const quickIngest = async (row) => {
+        if (!targetId) { setMsg({ text: '请先在上方选择一键入库的目标数据库。', error: true }); return }
+        setBusy('quick:' + row.id); setMsg({ text: '', error: false })
+        try {
+          const d = await api('/curation/one-click', { method: 'POST', body: { session_id: row.id, database_id: targetId, title: row.title || '', goal } })
+          setMsg({ text: d.message, error: false }); await loadRuns(); onChanged?.()
+        } catch (e) { setMsg({ text: e.message, error: true }) } finally { setBusy('') }
+      }
       const act = async (key, fn, text) => { setBusy(key); setMsg({ text: '', error: false }); try { await fn(); setMsg({ text: typeof text === 'function' ? text() : text, error: false }); await loadRuns(); onChanged?.() } catch (e) { setMsg({ text: e.message, error: true }) } finally { setBusy('') } }
       const changeExecutor = async (mode) => { if (!mode || mode === executor?.setting) return; setBusy('executor'); setMsg({ text: '', error: false }); try { const d = await api('/organizer/config', { method: 'POST', body: { executor: mode } }); setExecutor(d.executor); setMsg({ text: d.message, error: false }); await loadRuns() } catch (e) { setMsg({ text: e.message, error: true }) } finally { setBusy('') } }
       return h('div', { className: 'dlx-tabcontent' },
         h('style', null, CSS),
         h('div', { className: 'dlx-card dlx-list' },
           h('div', { className: 'dlx-row' }, h('strong', { className: 'dlx-grow', style: { fontSize: 16 } }, 'AI 整理并选取入库'), executor ? h(Chip, { kind: executor.effective === 'subagent' ? 'A' : executor.effective === 'unavailable' ? 'err' : '' }, `执行：${EXECUTOR_LABEL[executor.effective] || '待命'}`) : null, h(Chip, { kind: 'A' }, `并行上限 ${limits.concurrency}`), h(Chip, null, `每对话最多选 ${limits.max_kept_rounds} 轮`)),
-          h('div', { className: 'dlx-sub' }, '勾选对话后，AI 会先判断哪些轮次真正值得长期留存，再只整理选中的轮次。未选中的轮次保留原文但不生成知识；已有索引卡的轮次会跳过。'),
+          h('div', { className: 'dlx-sub' }, '每个对话右侧都有「一键入库」：AI 自行筛选值得留存的轮次、逐轮整理，再把草稿与库内已有知识及本轮其它草稿统一查重；只自动写入确认不重复的新知识，不需要逐轮确认。也可以继续勾选多个对话，走下方的人工核对流程。未选中的轮次保留原文但不生成知识；已有索引卡的轮次会跳过。'),
           executor ? h('div', { className: 'dlx-card', style: { background: C.inset, display: 'grid', gap: 6 } },
-            h('label', null, h('span', { className: 'dlx-label' }, '由谁执行 AI 筛选与逐轮整理（全局设置）'), h('select', { className: 'dlx-select', 'aria-label': 'AI 整理执行方式', value: executor.setting, disabled: !!busy, onChange: (e) => changeExecutor(e.target.value) }, [['auto', '自动选择（优先子代理）'], ['subagent', '子代理（必须使用）'], ['direct', '主模型直连']].map(([mode, label]) => h('option', { key: mode, value: mode }, label)))),
+            h('label', null, h('span', { className: 'dlx-label' }, '由谁执行 AI 筛选、逐轮整理与查重（全局设置）'), h('select', { className: 'dlx-select', 'aria-label': 'AI 整理执行方式', value: executor.setting, disabled: !!busy, onChange: (e) => changeExecutor(e.target.value) }, [['auto', '自动选择（优先子代理）'], ['subagent', '子代理（必须使用）'], ['direct', '主模型直连']].map(([mode, label]) => h('option', { key: mode, value: mode }, label)))),
             h('div', { className: 'dlx-sub' }, executorHint(executor)),
             h('div', { className: 'dlx-cap' }, `并行仍受 ${limits.concurrency} 个任务的上限约束，并同时遵守 DSH 的子代理并发容量。数据库写入始终由逐语主进程校验后执行，不交给子代理直接修改。`)) : null,
-          h('div', { className: 'dlx-cap' }, '你这次提交只授权 AI 读取所选对话来筛选，不会打开那些对话日常调用数据库的开关。写入仍逐轮预览并等待你确认；已经开启信任模式的对话会先强制整库备份再写入。多个独立模型任务并行运行，同一 SQLite 库的提交仍由数据库原子串行保护。'),
+          h('div', { className: 'dlx-cap' }, '这里的授权只针对本次操作，不会打开对话日常调用数据库的开关。点击每行的「一键入库」：AI 自动筛选、整理并独立查重，确认不重复的新知识自动写入；下方勾选多个对话再提交：仍逐轮预览并等待你确认。两者都受整库备份保护，按备份节奏复用或新建恢复点；写入由逐语主进程校验并原子提交。'),
           h('div', { className: 'dlx-row', style: { marginTop: 4, flexWrap: 'wrap' } },
             h('label', { className: 'dlx-grow', style: { minWidth: 260 } }, h('span', { className: 'dlx-label' }, 'AI 选取与整理的目标（留空使用通用规则）'), h('input', { className: 'dlx-input', value: goal, maxLength: 1200, onChange: (e) => setGoal(e.target.value), placeholder: '例如：只保留长期偏好、项目决定、可复用方法和未完成承诺，忽略寒暄与临时命令' })),
             h('label', { style: { minWidth: 260 } }, h('span', { className: 'dlx-label' }, '目标数据库'), h('select', { className: 'dlx-select', value: targetId, onChange: (e) => setTargetId(e.target.value) }, h('option', { value: '' }, '选择数据库…'), dbs.map((db) => h('option', { key: db.id, value: db.id }, `${db.name} · ${db.code}`)))))),
@@ -527,10 +697,11 @@ window.__ModuleLoader__.load({
           h('div', { className: 'dlx-cap' }, 'A = 此前已成功保存过原文；B = 从未保存过。本操作会把你勾选对话的真实轮次原文先保存到所选数据库，因此完成后会标为 A；这不等于所有轮次都已整理成知识。'),
           !loading && !sessions.length ? h('div', { className: 'dlx-sub' }, '当前宿主没有返回可选择的对话。') : null,
           !loading && sessions.length && !visible.length ? h('div', { className: 'dlx-sub' }, '当前筛选条件没有匹配的对话。') : null,
-          visible.length ? h('div', { style: { maxHeight: 270, overflow: 'auto', display: 'grid', gap: 6, paddingRight: 4 } }, visible.map((r) => h('label', { key: r.id, className: 'dlx-hit', style: { display: 'flex', gap: 9, alignItems: 'flex-start', padding: '8px 10px' } },
-            h('input', { type: 'checkbox', checked: selected.has(r.id), onChange: () => toggle(r.id), 'aria-label': `选择 ${r.title}` }),
+          visible.length ? h('div', { style: { maxHeight: 340, overflow: 'auto', display: 'grid', gap: 6, paddingRight: 4 } }, visible.map((r) => h('div', { key: r.id, className: 'dlx-hit', style: { display: 'flex', gap: 9, alignItems: 'flex-start', padding: '8px 10px' } },
+            h('input', { type: 'checkbox', checked: selected.has(r.id), onChange: () => toggle(r.id), 'aria-label': `选择 ${r.title}`, style: { marginTop: 5 } }),
             h('div', { className: 'dlx-grow' }, h('div', { className: 'dlx-row' }, h(Chip, { kind: r.risk?.label === 'A' ? 'A' : 'B' }, r.risk?.label || 'B'), h('strong', { className: 'dlx-grow' }, r.title || r.id), r.archived ? h(Chip, null, 'DSH 已归档') : null, r.pinned ? h(Chip, null, '置顶') : null, r.running ? h(Chip, { kind: 'B' }, '运行中') : null),
-              h('div', { className: 'dlx-cap' }, `${r.workspace || '未归工作区'} · ${fmtBytes(r.bytes)} · ${fmtTime(r.mtime)} · ${r.risk?.level === 'safe' ? '已留存且无新增' : r.risk?.level === 'never' ? '从未入库' : r.risk?.level === 'new_content' ? '入库后有新内容' : '留存状态待确认'}`))))) : null,
+              h('div', { className: 'dlx-cap' }, `${r.workspace || '未归工作区'} · ${fmtBytes(r.bytes)} · ${fmtTime(r.mtime)} · ${r.risk?.level === 'safe' ? '已留存且无新增' : r.risk?.level === 'never' ? '从未入库' : r.risk?.level === 'new_content' ? '入库后有新内容' : '留存状态待确认'}`)),
+            h(Btn, { small: true, kind: 'primary', disabled: !!busy || !targetId, title: targetId ? `让 AI 筛选、整理、独立查重后自动写入 ${dbs.find((db) => db.id === targetId)?.name || '所选数据库'}` : '请先选择目标数据库', onClick: () => quickIngest(r) }, busy === 'quick:' + r.id ? '正在提交…' : '一键入库')))) : null,
           h('div', { className: 'dlx-row', style: { justifyContent: 'flex-end' } },
             h(Btn, { kind: 'primary', disabled: !!busy || !selected.size || !targetId, onClick: submit }, busy === 'submit' ? '正在提交…' : `让 AI 并行筛选并整理所选 ${selected.size} 个对话`))),
         h('div', { className: 'dlx-row', style: { margin: '18px 0 8px' } }, h('strong', { className: 'dlx-grow', style: { fontSize: 16 } }, 'AI 筛选与整理记录'), h('span', { className: 'dlx-cap' }, '每 2.5 秒自动刷新；关闭页面后后台任务继续')),
@@ -540,15 +711,15 @@ window.__ModuleLoader__.load({
           const pendingIds = items.filter((i) => i.status === 'awaiting_confirmation' && i.operation_id).map((i) => i.operation_id)
           const active = ['queued', 'screening', 'organizing'].includes(run.status); const good = ['applied', 'completed'].includes(run.status); const bad = ['failed', 'partial', 'rejected'].includes(run.status)
           return h('div', { key: run.id, className: 'dlx-card dlx-list' },
-            h('div', { className: 'dlx-row' }, h(Chip, { kind: good ? 'ok' : bad ? (run.status === 'partial' ? 'B' : 'err') : run.status === 'cancelled' ? '' : 'B' }, LABEL(CURATION_STATUS, run.status)), h('strong', { className: 'dlx-grow' }, run.session_title || run.session_id), workerLabel(run) ? h(Chip, { kind: run.executor === 'subagent' ? 'A' : '' }, workerLabel(run)) : null, h(Chip, { kind: 'A' }, run.database_code || run.database_name || ''), h('span', { className: 'dlx-cap' }, fmtTime(run.created_at))),
+            h('div', { className: 'dlx-row' }, h(Chip, { kind: good ? 'ok' : bad ? (run.status === 'partial' ? 'B' : 'err') : run.status === 'cancelled' ? '' : 'B' }, LABEL(CURATION_STATUS, run.status)), h('strong', { className: 'dlx-grow' }, run.session_title || run.session_id), run.auto_apply ? h(Chip, { kind: 'A' }, '一键入库 · AI 自主查重') : null, workerLabel(run) ? h(Chip, { kind: run.executor === 'subagent' ? 'A' : '' }, workerLabel(run)) : null, h(Chip, { kind: 'A' }, run.database_code || run.database_name || ''), h('span', { className: 'dlx-cap' }, fmtTime(run.created_at))),
             h('div', { className: 'dlx-cap' }, `对话 ${run.session_id} · 共 ${items.length || run.total_rounds || 0} 轮 · AI 选中 ${kept.length} 轮 · 未纳入 ${skipped.length} 轮 · 已入库 ${count('applied')} · 等待确认 ${count('awaiting_confirmation')} · 整理中 ${count('queued') + count('running') + count('pending')} · 失败 ${count('failed')} · 已拒绝 ${count('rejected')}`),
             run.goal ? h('div', { className: 'dlx-sub' }, `留存目标：${run.goal}`) : null,
-            h('div', { className: 'dlx-sub' }, run.status === 'queued' ? (executor?.effective === 'subagent' ? '已排队，等待并行工作槽或子代理空位。' : '已排队，等待并行工作槽。') : run.status === 'screening' ? `${run.executor === 'subagent' ? workerLabel(run) : 'AI'} 正在阅读紧凑的轮次目录并选取值得留存的轮次；不会把所有轮次都当作知识。` : run.status === 'organizing' ? `AI 正在并行整理选中的轮次；最多 ${limits.concurrency} 个任务同时运行，完成一个就补下一个。${run.executor === 'subagent' ? '每个整理任务运行在各自的子代理会话里，列表下方会标出实际执行者。' : ''}` : run.status === 'awaiting_confirmation' ? '有整理结果等待你审阅。确认前知识条目尚未写入；原文已归档。' : run.status === 'applied' ? 'AI 选中的轮次已全部整理入库；你跳过的轮次仍只有原文。' : run.status === 'completed' ? '筛选完成，没有需要新整理的轮次。' : run.status === 'partial' ? '部分轮次已完成，仍有失败或被拒项；可以只重试未完成项。' : run.status === 'rejected' ? '选中的整理写入已被拒绝，原文保留。' : run.status === 'cancelled' ? '任务已取消；已经写入的内容和原始归档不会被回滚。' : '任务没有完成，原文仍保留在目标数据库。'),
+            h('div', { className: 'dlx-sub' }, run.status === 'queued' ? (executor?.effective === 'subagent' ? '已排队，等待并行工作槽或子代理空位。' : '已排队，等待并行工作槽。') : run.status === 'screening' ? `${run.executor === 'subagent' ? workerLabel(run) : 'AI'} 正在阅读紧凑的轮次目录并选取值得留存的轮次；不会把所有轮次都当作知识。` : run.status === 'organizing' ? (run.auto_apply ? `AI 正在逐轮整理，完成后还会统一审核查重：对照库内已有知识和本次全部草稿，只写入确认不重复的新知识。草稿在审核完成前不会写入。${run.executor === 'subagent' ? '整理与审核由独立子代理执行。' : ''}` : `AI 正在并行整理选中的轮次；最多 ${limits.concurrency} 个任务同时运行，完成一个就补下一个。${run.executor === 'subagent' ? '每个整理任务运行在各自的子代理会话里，列表下方会标出实际执行者。' : ''}`) : run.status === 'awaiting_confirmation' ? '有整理结果等待你审阅。确认前知识条目尚未写入；原文已归档。' : run.status === 'applied' ? (run.auto_apply ? '一键入库完成：AI 审核后确认不重复的新知识已写入，重复草稿已跳过；原文与跳过的轮次保留。' : 'AI 选中的轮次已全部整理入库；你跳过的轮次仍只有原文。') : run.status === 'completed' ? (run.auto_apply ? '一键入库审核完成：没有需要新写入的知识，已有内容和原文保留。' : '筛选完成，没有需要新整理的轮次。') : run.status === 'partial' ? '部分轮次已完成，仍有失败或被拒项；可以只重试未完成项。' : run.status === 'rejected' ? '选中的整理写入已被拒绝，原文保留。' : run.status === 'cancelled' ? '任务已取消；已经写入的内容和原始归档不会被回滚。' : '任务没有完成，原文仍保留在目标数据库。'),
             run.error ? h('div', { style: { color: C.error, fontSize: 12, whiteSpace: 'pre-wrap' } }, run.error) : null,
             kept.length ? h('div', { style: { display: 'grid', gap: 4, borderTop: `1px solid ${C.border}`, paddingTop: 7 } }, kept.map((i) => h('div', { key: i.id, className: 'dlx-row', style: { alignItems: 'flex-start' } }, h(Chip, { kind: i.status === 'applied' ? 'ok' : i.status === 'failed' || i.status === 'rejected' ? 'err' : 'A' }, LABEL(CURATION_ITEM_STATUS, i.status)), h('div', { className: 'dlx-grow' }, h('strong', null, `第 ${i.turn_no} 轮${i.title ? ` · ${i.title}` : ''}`), h('div', { className: 'dlx-cap' }, `AI 保留理由：${i.reason || '值得长期留存'}${workerLabel(i) ? ` · 执行：${workerLabel(i)}` : ''}${i.error ? ` · ${i.error}` : ''}`))))) : null,
             skipped.length ? h('div', { style: { borderTop: `1px solid ${C.border}`, paddingTop: 7 } }, h('div', { className: 'dlx-cap', style: { fontWeight: 650 } }, `AI 未选中的轮次（${skipped.length}）`), h('div', { style: { display: 'grid', gap: 3, maxHeight: 170, overflow: 'auto' } }, skipped.map((i) => h('div', { key: i.id, className: 'dlx-cap' }, `第 ${i.turn_no} 轮${i.title ? ` · ${i.title}` : ''} — ${i.reason || '本次不纳入知识库'}`)))) : null,
             h('div', { className: 'dlx-row' },
-              pendingIds.length ? h(Btn, { small: true, kind: 'primary', disabled: !!busy, onClick: () => setConfirm({ sessionId: run.session_id, ids: pendingIds }) }, `查看差异并一次确认 ${pendingIds.length} 项`) : null,
+              pendingIds.length && !run.auto_apply ? h(Btn, { small: true, kind: 'primary', disabled: !!busy, onClick: () => setConfirm({ sessionId: run.session_id, ids: pendingIds }) }, `查看差异并一次确认 ${pendingIds.length} 项`) : null,
               ['failed', 'partial', 'rejected'].includes(run.status) ? h(Btn, { small: true, disabled: !!busy, onClick: () => act('retry:' + run.id, () => api('/curation/retry', { method: 'POST', body: { id: run.id } }), '已重试未完成轮次，AI 只处理失败或被拒项，不会重复已入库内容。') }, '重试未完成项') : null,
               ['queued', 'screening', 'organizing', 'awaiting_confirmation'].includes(run.status) ? h(Btn, { small: true, kind: 'danger', disabled: !!busy, onClick: () => act('cancel:' + run.id, () => api('/curation/cancel', { method: 'POST', body: { id: run.id } }), '已取消该筛选任务；已写入的内容保留。') }, '取消任务') : null))
         })),
@@ -559,9 +730,9 @@ window.__ModuleLoader__.load({
       const [tab, setTab] = useState('databases')
       return h(Modal, { wide: true, title: '逐语数据库', onClose },
         h('div', { className: 'dlx-row', style: { padding: '14px 18px 0', flex: 'none' } }, h('div', { className: 'dlx-grow' }, h('strong', { style: { fontSize: 17 } }, '逐语 · 本地知识档案柜'), h('div', { className: 'dlx-cap' }, '数据只保存在本机。DSH 原生归档 ≠ 已录入数据库；A/B 只看是否成功录入。')), h(Btn, { small: true, ghost: true, onClick: onClose, 'aria-label': '关闭逐语数据库' }, '✕')),
-        h('div', { className: 'dlx-tabs', role: 'tablist' }, [['databases', '数据库目录与主动搜索'], ['curation', 'AI 整理选取入库'], ['sessions', '统一会话管理与留存提醒'], ['maintenance', '存储压缩、迁移与重启'], ['backups', '写入备份与恢复']].map(([id, label]) => h('button', { key: id, type: 'button', role: 'tab', 'aria-selected': tab === id, className: `dlx-tab ${tab === id ? 'on' : ''}`, onClick: () => setTab(id) }, label)), h('span', { style: { flex: 1 } })),
+        h('div', { className: 'dlx-tabs', role: 'tablist' }, [['databases', '数据库目录与主动搜索'], ['curation', 'AI 整理选取入库'], ['sessions', '会话管理与存储维护'], ['backups', '写入备份与恢复']].map(([id, label]) => h('button', { key: id, type: 'button', role: 'tab', 'aria-selected': tab === id, className: `dlx-tab ${tab === id ? 'on' : ''}`, onClick: () => setTab(id) }, label)), h('span', { style: { flex: 1 } })),
         tab === 'databases' ? h('div', { style: { display: 'contents' } },
-          h('style', null, CSS), h(DatabasePanel, { onChanged: () => {} })) : h('div', { key: tab, className: 'dlx-tabbody', role: 'tabpanel', 'aria-label': '逐语数据库内容' }, tab === 'curation' ? h(CurationPanel, { onChanged: () => {} }) : tab === 'sessions' ? h(SessionsPanel, { onChanged: () => {} }) : tab === 'backups' ? h(BackupPanel) : h(MaintenancePanel)))
+          h('style', null, CSS), h(DatabasePanel, { onChanged: () => {} })) : h('div', { key: tab, className: 'dlx-tabbody', role: 'tabpanel', 'aria-label': '逐语数据库内容' }, tab === 'curation' ? h(CurationPanel, { onChanged: () => {} }) : tab === 'sessions' ? h(SessionMaintenancePanel, { onChanged: () => {} }) : h(BackupPanel)))
     }
 
     function LedgerSidebarAction({ wide }) {
@@ -577,7 +748,7 @@ window.__ModuleLoader__.load({
         ctx.effect(() => ctx.slots.inject('sidebar.footer.action', () => ctx.slots.register({ name: 'sidebar.footer.action', id: 'dialogue-ledger.manage', order: 210 }, LedgerSidebarAction)), 'dialogue-ledger.sidebar-action')
         ctx.effect(() => ctx.slots.inject('sidebar.workspaces.session.row.action', () => ctx.slots.register({ name: 'sidebar.workspaces.session.row.action', id: 'dialogue-ledger.switch', order: 290 }, SidebarLedgerSwitch)), 'dialogue-ledger.row-switch')
       },
-      _internals: { API, C, ConfirmDialog, BatchConfirmDialog, PermissionDialog, LedgerConversationView, LedgerOverlay, DatabasePanel, SessionsPanel, BackupPanel, CurationPanel },
+      _internals: { API, C, ConfirmDialog, BatchConfirmDialog, PermissionDialog, LedgerConversationView, LedgerOverlay, DatabasePanel, SessionMaintenancePanel, BackupPanel, CurationPanel },
     }
   },
 })

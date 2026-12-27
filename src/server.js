@@ -35,7 +35,7 @@ function layersFrom(v, fallback = ['summary', 'core', 'body']) {
 }
 
 /** Authenticated same-origin DSH Host API for the browser half and its HTTP tests. */
-export function registerHttpApi(ctx, hub, manager, version = '2.3.0', organizer = null) {
+export function registerHttpApi(ctx, hub, manager, version = '2.4.0', organizer = null) {
   const connection = ctx.get?.('connection') ?? ctx.connection
   if (!connection?.fetch || typeof connection.fetch.register !== 'function') {
     console.warn('[dialogue-ledger] Host fetch API unavailable; UI routes were not registered')
@@ -99,7 +99,8 @@ export function registerHttpApi(ctx, hub, manager, version = '2.3.0', organizer 
         const b = await body(req)
         const request = hub.createSaveRequest(need(b.session_id, 'session_id'), { databaseId: need(b.database_id, 'database_id'), turns: b.turns, title: b.title ?? '', note: b.note ?? '' })
         organizer?.kick()
-        return json({ ok: true, request, message: '已手动标记并加入后台队列：先保存所选轮次的完整原文，再由 AI 整理索引卡。不会自动回追其它轮次。' })
+        const policy = hub.catalog.getPolicy(request.session_id)
+        return json({ ok: true, request, message: policy.ai_enabled ? '已手动标记并加入后台队列：先保存所选轮次的完整原文，再由 AI 整理索引卡。不会自动回追其它轮次。' : '已加入后台队列：先保存所选轮次的完整原文。当前对话的 AI 访问关闭，原文保存后整理会暂停；开启访问后会自动继续，不会自动回追其它轮次。' })
       })
       route('/requests/cancel', ['POST'], async (req) => { const b = await body(req); const r = hub.catalog.getSaveRequest(need(b.id, 'id')); if (!r) throw new LedgerError('REQUEST_NOT_FOUND', '找不到保存请求', 404); if (!['pending', 'failed'].includes(r.status)) throw new LedgerError('REQUEST_NOT_PENDING', '只有待处理或失败的请求可以取消', 409); const request = hub.catalog.updateSaveRequest(r.id, { status: 'cancelled' }); organizer?.kick(); return json({ ok: true, request }) })
       route('/organizer/retry', ['POST'], async (req) => {
@@ -109,6 +110,10 @@ export function registerHttpApi(ctx, hub, manager, version = '2.3.0', organizer 
           const r = hub.catalog.getSaveRequest(job.request_id)
           if (!r || !['failed', 'pending', 'validating'].includes(r.status)) throw new LedgerError('REQUEST_NOT_RETRYABLE', '该存档请求已不在可重试状态', 409)
           hub.catalog.updateSaveRequest(r.id, { status: 'pending', error: '' })
+        }
+        if (job.source === 'manual_round' && job.request_id) {
+          const r = hub.catalog.getSaveRequest(job.request_id)
+          if (r?.status === 'failed') hub.catalog.updateSaveRequest(r.id, { status: 'archived', error: '' })
         }
         const updated = hub.catalog.updateJob(job.id, { status: 'queued', error: null, executor: null, subagent_id: null, subagent_name: null })
         organizer?.kick(); return json({ ok: true, job: updated })
@@ -136,6 +141,14 @@ export function registerHttpApi(ctx, hub, manager, version = '2.3.0', organizer 
         const executor = organizer?.executorStatus?.()
         const worker = executor?.effective === 'subagent' ? '独立子代理' : '当前主模型'
         return json({ ok: true, runs, message: `已把 ${runs.length} 个对话交给${worker}并行筛选（最多同时 ${organizer?.concurrency ?? 1} 个任务）。先把所选对话原文安全归档，再由 AI 选择值得留存的轮次并逐轮整理；不会仅凭“已归档”就全部写入知识。` })
+      })
+      route('/curation/one-click', ['POST'], async (req) => {
+        if (!organizer) throw new LedgerError('ORGANIZER_UNAVAILABLE', '后台 AI 整理器未启用', 503)
+        const b = await body(req); const sid = need(b.session_id, 'session_id'); const databaseId = need(b.database_id, 'database_id')
+        const db = hub.catalog.getDatabase(databaseId); if (!db) throw new LedgerError('DATABASE_NOT_FOUND', '目标数据库不存在', 404)
+        const run = hub.catalog.createCurationRun({ sessionId: sid, databaseId: db.id, title: typeof b.title === 'string' ? b.title : '', goal: typeof b.goal === 'string' ? b.goal : '', autoApply: true })
+        organizer.kick()
+        return json({ ok: true, run, message: '已提交一键入库：先保存完整原文，AI 筛选值得留存的轮次并整理，再做一次独立查重审核；确认不是重复的新知识会自动受整库备份保护写入，无需逐轮确认。' })
       })
       route('/organizer/config', ['POST'], async (req) => {
         if (!organizer) throw new LedgerError('ORGANIZER_UNAVAILABLE', '后台 AI 整理器未启用', 503)
@@ -177,6 +190,11 @@ export function registerHttpApi(ctx, hub, manager, version = '2.3.0', organizer 
       })
       route('/backups/restore', ['POST'], async (req) => { const b = await body(req); return json(hub.restoreBackup(need(b.id, 'id'))) })
       route('/backups/delete', ['POST'], async (req) => { const b = await body(req); return json(hub.deleteBackup(need(b.id, 'id'))) })
+      route('/backups/policy', ['POST'], async (req) => {
+        const b = await body(req); const policy = hub.catalog.setBackupPolicy({ mode: need(b.mode, 'mode') })
+        return json({ ok: true, backup_policy: policy, message: policy.mode === 'conversation' ? '备份方式已改为每个对话在每个目标库最多共用一份写入前快照。' : `备份方式已改为每累计 ${policy.entry_batch} 条知识写入一份快照；下一批写入前生效。` })
+      })
+      route('/inventory', ['GET'], async (req) => json({ ok: true, ...(await manager.inventory({ includeArchived: query(req).get('include_archived') !== '0' })) }))
       route('/sessions', ['GET'], async (req) => json({ ok: true, sessions: await manager.list({ includeArchived: query(req).get('include_archived') !== '0' }) }))
       route('/risk', ['GET'], async (req) => json({ ok: true, risk: await manager.riskFor(need(query(req).get('session_id'), 'session_id')) }))
       route('/sessions/manage', ['POST'], async (req) => { const b = await body(req); return json(await manager.manage(need(b.session_id, 'session_id'), need(b.action, 'action'))) })

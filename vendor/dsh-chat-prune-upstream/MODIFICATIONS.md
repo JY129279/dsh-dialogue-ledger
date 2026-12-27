@@ -19,7 +19,7 @@
    `createConversationMaintenance`、`createConversationStorage`、
    `createSessionSources`、`createRestartController` 和 `trackAgentHandles`。
    不加载上游浏览器浮层，不注册 `/dsh-chat-prune` 路由或界面；逐语自己的
-   `/api/dialogue-ledger/maintenance/*` 与「存储压缩、迁移与重启」选项卡调用它们。
+   `/api/dialogue-ledger/maintenance/*` 与逐语「会话管理与存储维护」合并子页调用它们。
 2. `lib/index.js` 原从 `@deepseek-ai/schemastery` 引入 `z` 构造上游独立插件
    Config。作为库被逐语引用时，依赖解析从逐语仓库出发，因此替换成了仅用于
    模块求值、不会参与逐语配置校验的链式占位构造器。逐语自己的工具参数由
@@ -29,6 +29,10 @@
    自动处理逐语判定为 safe 的行，其余逐项列明并由用户单独确认。
 4. 删除时默认要求上游备份开启（`backup: true`），保留原生会话文件到
    `deleted-sessions`；这与逐语数据库的整库备份是两类不同对象。
+5. `listSessions()` 的目录枚举仍按原顺序逐项构造候选；逐会话的 footprint、
+   标题读取与压缩清单摘要改为最多 8 路有界并发，只读元数据、不读会话正文。
+   输出顺序仍按原候选顺序，符号链接/受管路径检查与错误语义不变，用于消除
+   逐语统一盘点首次打开时逐文件排队造成的延迟。
 
 ## 内置运行时与接管范围
 

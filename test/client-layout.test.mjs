@@ -36,23 +36,39 @@ test('宽面板把剩余高度交给独立滚动区，不再由 overflow:hidden 
   assert.match(body, /overscroll-behavior:contain/)
 })
 
-test('数据库页保留独立滚动，其余四个子页统一进入可纵向滚动的弹性内容区', () => {
+test('数据库页保留独立滚动，其余三个子页统一进入可纵向滚动的弹性内容区', () => {
   const overlay = functionSource('LedgerOverlay', 'LedgerSidebarAction')
   assert.match(overlay, /tab === 'databases' \? h\('div', \{ style: \{ display: 'contents' \} \}/)
   assert.match(overlay, /h\('div', \{ key: tab, className: 'dlx-tabbody', role: 'tabpanel'/)
-  assert.match(overlay, /tab === 'curation' \? h\(CurationPanel[^\n]+tab === 'sessions' \? h\(SessionsPanel[^\n]+tab === 'backups' \? h\(BackupPanel\) : h\(MaintenancePanel\)/)
+  assert.match(overlay, /tab === 'curation' \? h\(CurationPanel[^\n]+tab === 'sessions' \? h\(SessionMaintenancePanel[^\n]+: h\(BackupPanel\)\)/)
+  assert.doesNotMatch(overlay, /\bSessionsPanel\b|\bMaintenancePanel\b|\[['"]maintenance['"]/)
 
   const database = functionSource('DatabasePanel', 'BackupPanel')
   assert.match(database, /className: 'dlx-overbody'/)
   assert.match(rule('.dlx-overbody'), /overflow:auto/)
 
-  for (const [name, next] of [['BackupPanel', 'SessionsPanel'], ['SessionsPanel', 'MaintenancePanel'], ['CurationPanel', 'LedgerOverlay']]) {
+  for (const [name, next] of [['BackupPanel', 'SessionMaintenancePanel'], ['SessionMaintenancePanel', 'CurationPanel'], ['CurationPanel', 'LedgerOverlay']]) {
     const panel = functionSource(name, next)
-    assert.match(panel, /className: 'dlx-tabcontent'/, `${name} 应使用统一内容区`)
+    assert.match(panel, name === 'SessionMaintenancePanel' ? /className: 'dlx-list dlx-tabcontent'/ : /className: 'dlx-tabcontent'/, `${name} 应使用统一内容区`)
     assert.doesNotMatch(panel, /return h\('div', \{ style: \{ padding: 16, overflow: 'auto' \} \}/, `${name} 不应再依赖自身 inline overflow`)
   }
-  const maintenance = functionSource('MaintenancePanel', 'CurationPanel')
-  assert.equal((maintenance.match(/className: 'dlx-list dlx-tabcontent'/g) || []).length, 2, '加载态与正常态都应带内边距')
+  const unified = functionSource('SessionMaintenancePanel', 'CurationPanel')
+  assert.equal((unified.match(/className: 'dlx-list dlx-tabcontent'/g) || []).length, 2, '加载态与正常态都应带内边距')
+})
+
+test('四个子页把会话留存与存储维护合成一个入口、一份列表', () => {
+  const overlay = functionSource('LedgerOverlay', 'LedgerSidebarAction')
+  assert.ok(overlay.includes("[['databases', '数据库目录与主动搜索'], ['curation', 'AI 整理选取入库'], ['sessions', '会话管理与存储维护'], ['backups', '写入备份与恢复']]"), '四个子页按新顺序排列')
+
+  const unified = functionSource('SessionMaintenancePanel', 'CurationPanel')
+  assert.match(unified, /const inventory = await api\('\/inventory'\)/, '一次宿主盘点同时取得 A/B 留存与存储状态')
+  assert.doesNotMatch(unified, /api\('\/sessions'\)|api\('\/maintenance'\)/, '刷新不再分别扫两遍会话目录')
+  assert.equal((unified.match(/rows\.map\(\(r\) =>/g) || []).length, 1, '原生会话只显示一份列表')
+  assert.doesNotMatch(unified, /local\.map\(|picked\.set|\bpicked\b/, '不再保留第二份本地会话列表和独立勾选集')
+  for (const action of ['检查所选留存', '导出所选', '压缩记录', '自动压缩旧会话', '跨设备迁移包', '其他本地 DSH 来源', '桌面重启辅助', '先保存到数据库']) {
+    assert.ok(unified.includes(action), `合并后的操作入口不应丢失：${action}`)
+  }
+  assert.match(unified, /已压缩/, '压缩状态直接显示在同一会话行')
 })
 
 test('子页与窄屏不会把操作按钮挤出面板', () => {
@@ -64,4 +80,11 @@ test('子页与窄屏不会把操作按钮挤出面板', () => {
   assert.match(rule('.dlx-list'), /min-width:0/)
   assert.match(rule('.dlx-list>*'), /min-width:0/)
   assert.match(rule('.dlx-tabcontent'), /min-width:0/)
+})
+
+test('主动搜索重试时清除上一次的请求错误', () => {
+  const database = functionSource('DatabasePanel', 'BackupPanel')
+  const runSearch = database.match(/const runSearch = useCallback\(async \(opts\) => \{([^\n]+)\}, \[q, channel, sel\]\)/)?.[1]
+  assert.ok(runSearch, '应能定位主动搜索函数')
+  assert.match(runSearch, /setSearching\(true\); setError\(''\); try /, '开始搜索时清除旧的错误提示')
 })

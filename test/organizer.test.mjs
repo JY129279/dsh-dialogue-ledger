@@ -118,7 +118,7 @@ test('several automatic proposals from one batch are confirmed once and their or
     await t.organizer.runOnce()
     for (const job of jobs) assert.equal(t.hub.catalog.getJob(job.id).status, 'applied')
     assert.equal(t.fake.calls.length, 2)
-    assert.equal(t.hub.catalog.listBackups().length, 2)
+    assert.equal(t.hub.catalog.listBackups().length, 1)
     assert.equal(t.hub.store(t.db.id).listRounds({ sessionId: 's1' }).filter((r) => r.annotated).length, 2)
   } finally { t.close() }
 })
@@ -167,6 +167,89 @@ test('manual pending request drains in background: raw archive first, then per-t
     assert.equal(t.hub.catalog.getJob(job.id).status, 'applied')
     assert.equal(t.hub.catalog.getSaveRequest(req.id).status, 'organized')
     assert.equal(t.hub.store(t.db.id).listRoundEntries(job.round_id).length, 1)
+  } finally { t.close() }
+})
+
+test('manual archive with AI access off keeps raw text and resumes automatically when access is enabled later', async () => {
+  const t = setup('manual-resume', fakeModel())
+  try {
+    const req = t.hub.catalog.createSaveRequest('s1', { databaseId: t.db.id, turns: [1] })
+    await t.organizer.runOnce()
+    assert.equal(t.hub.catalog.getJob(`archive:${req.id}`).status, 'completed')
+    assert.equal(t.hub.catalog.getSaveRequest(req.id).status, 'archived')
+    assert.equal(t.hub.catalog.getJob(`manual:${req.id}:1`), null)
+    assert.equal(t.fake.calls.length, 0, 'no model work while access is off')
+    assert.equal(t.hub.store(t.db.id).listRounds({ sessionId: 's1' }).length, 1, 'selected raw round is already durable')
+
+    t.hub.catalog.setPolicy('s1', { ai_enabled: true, allowed_db_ids: [t.db.id] })
+    await t.organizer.runOnce()
+    const job = t.hub.catalog.getJob(`manual:${req.id}:1`)
+    assert.equal(job.status, 'awaiting_confirmation'); assert.equal(job.attempts, 1)
+    assert.equal(t.fake.calls.length, 1, 'the archived selection resumes without resubmitting or rereading native logs')
+    await t.organizer.runOnce()
+    assert.equal(t.fake.calls.length, 1, 'repeated scheduler ticks do not duplicate the child job')
+    t.hub.confirmOperation(job.operation_id); await t.organizer.runOnce()
+    assert.equal(t.hub.catalog.getSaveRequest(req.id).status, 'organized')
+    assert.equal(t.hub.catalog.getSaveRequest(req.id).error, '')
+  } finally { t.close() }
+})
+
+test('a failed manual round is visible on the request, retains raw text, and clears after retry succeeds', async () => {
+  const t = setup('manual-failure', fakeModel({ output: new Error('模拟手动整理失败') }))
+  try {
+    t.hub.catalog.setPolicy('s1', { ai_enabled: true, allowed_db_ids: [t.db.id] })
+    const req = t.hub.catalog.createSaveRequest('s1', { databaseId: t.db.id, turns: [1] })
+    await t.organizer.runOnce()
+    let job = t.hub.catalog.getJob(`manual:${req.id}:1`)
+    assert.equal(job.status, 'failed'); assert.match(job.error, /模拟手动整理失败/)
+    let saved = t.hub.catalog.getSaveRequest(req.id)
+    assert.equal(saved.status, 'failed'); assert.match(saved.error, /第 1 轮整理失败/); assert.match(saved.error, /原文已保留/)
+    assert.equal(t.hub.store(t.db.id).listRounds({ sessionId: 's1' }).length, 1)
+    assert.equal(t.hub.catalog.archiveState('s1').label, 'A')
+
+    t.fake.setOutput(JSON.stringify(good))
+    t.hub.catalog.updateSaveRequest(req.id, { status: 'archived', error: '' }) // same reset /organizer/retry performs for a manual child
+    t.hub.catalog.updateJob(job.id, { status: 'queued', error: null, executor: null, subagent_id: null, subagent_name: null })
+    await t.organizer.runOnce()
+    job = t.hub.catalog.getJob(job.id)
+    assert.equal(job.status, 'awaiting_confirmation'); assert.equal(job.attempts, 2)
+    saved = t.hub.catalog.getSaveRequest(req.id)
+    assert.equal(saved.status, 'archived'); assert.equal(saved.error, '')
+    t.hub.confirmOperation(job.operation_id); await t.organizer.runOnce()
+    saved = t.hub.catalog.getSaveRequest(req.id)
+    assert.equal(saved.status, 'organized'); assert.equal(saved.error, '')
+  } finally { t.close() }
+})
+
+test('a raw archive failure keeps its own request error instead of being mistaken for an archived round awaiting organization', async () => {
+  const t = setup('manual-archive-failure', fakeModel())
+  try {
+    t.organizer.readSession = async () => { throw new Error('模拟原生会话读取失败') }
+    t.hub.catalog.setPolicy('s1', { ai_enabled: true, allowed_db_ids: [t.db.id] })
+    const req = t.hub.catalog.createSaveRequest('s1', { databaseId: t.db.id, turns: [1] })
+    await t.organizer.runOnce()
+    const saved = t.hub.catalog.getSaveRequest(req.id)
+    assert.equal(saved.status, 'failed'); assert.match(saved.error, /模拟原生会话读取失败/)
+    assert.equal(t.hub.catalog.getJob(`archive:${req.id}`).status, 'failed')
+    assert.equal(t.hub.catalog.getJob(`manual:${req.id}:1`), null)
+    assert.equal(t.hub.catalog.archiveState('s1').label, 'B', 'nothing was archived')
+    assert.equal(t.fake.calls.length, 0)
+  } finally { t.close() }
+})
+
+test('starting the repaired organizer requeues only the legacy DSH maxDepth infrastructure failure', async () => {
+  const t = setup('manual-legacy-depth', fakeModel())
+  try {
+    t.hub.catalog.setPolicy('s1', { mode: 'automatic', archive_target: t.db.id, ai_enabled: true, allowed_db_ids: [t.db.id], effective_from_seq: 1 })
+    for (const e of conversation()) t.hub.onLiveEvent('s1', { title: '偏好' }, e)
+    const id = 'auto:s1:1'
+    t.hub.catalog.createJob({ id, sessionId: 's1', databaseId: t.db.id, turnNo: 1, roundId: t.hub.store(t.db.id).listRounds({ sessionId: 's1' })[0].id, source: 'auto', status: 'failed', error: 'subagent depth 1 exceeds maxDepth 0' })
+    const unrelated = t.hub.catalog.createJob({ id: 'auto:other-check', sessionId: 's2', databaseId: t.db.id, source: 'auto', status: 'failed', error: '模型网络中断' })
+    t.organizer.start()
+    for (let i = 0; i < 40 && t.hub.catalog.getJob(id).status === 'queued'; i++) await new Promise((resolve) => setTimeout(resolve, 20))
+    const job = t.hub.catalog.getJob(id)
+    assert.equal(job.status, 'awaiting_confirmation'); assert.equal(job.error, null); assert.equal(t.fake.calls.length, 1)
+    assert.equal(t.hub.catalog.getJob(unrelated.id).status, 'failed', 'unrelated model failures stay visible for explicit retry')
   } finally { t.close() }
 })
 

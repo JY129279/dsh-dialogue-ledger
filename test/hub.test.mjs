@@ -191,6 +191,55 @@ test('A/B labels, new-content detection, pending/failed caution, and DSH archive
   } finally { t.close() }
 })
 
+test('risk scan reads only clean A logs, reuses verified activity, and never hides a newly appended live event', async () => {
+  const t = setup('risk-fast')
+  try {
+    const events = conversation()
+    const db = t.hub.createDatabase({ name: '快速盘点库' })
+    let coldReads = 0; let liveReads = 0; let live = null; let coldFailure = false
+    const ctx = { get(name) {
+      if (name === 'sessions') return { get: (id) => id === 's1' || id === 's2' ? live : null }
+      if (name === 'sessionQuery') return { readSession: async (id) => { coldReads++; if (coldFailure || id === 'broken') throw new Error('模拟读取失败'); return { header: {}, events } } }
+      return undefined
+    } }
+    const manager = new ConversationManager({ ctx, hub: t.hub })
+    // Never saved: no reason to open its (possibly enormous) native log.
+    assert.equal((await manager.riskFor('s1', null, 'rev-b')).code, 'NEVER_ARCHIVED')
+    let failed = t.hub.createSaveRequest('s1', { databaseId: db.id, turns: [3] }); t.hub.catalog.updateSaveRequest(failed.id, { status: 'failed', error: '模拟失败' })
+    assert.equal((await manager.riskFor('s1', null, 'rev-failed')).code, 'ARCHIVE_FAILED')
+    t.hub.catalog.updateSaveRequest(failed.id, { status: 'cancelled' })
+    let pending = t.hub.createSaveRequest('s1', { databaseId: db.id, turns: [1] })
+    assert.equal((await manager.riskFor('s1', null, 'rev-p')).code, 'ARCHIVE_PENDING')
+    assert.equal(coldReads, 0, 'B / failed / pending must not decode native logs')
+    // Saving the first turn makes it A. First verification reads once; repeated
+    // refreshes against the same storage revision reuse that pure result.
+    await t.hub.archiveRequest('s1', pending.id, async () => ({ header: {}, events }))
+    let r = await manager.riskFor('s1', null, 'rev-1'); assert.equal(r.code, 'NEW_CONTENT_AFTER_SAVE'); assert.equal(coldReads, 1)
+    r = await manager.riskFor('s1', null, 'rev-1'); assert.equal(r.last_seq, 10); assert.equal(coldReads, 1)
+    assert.equal(manager.diagnostics.activity_cache_hits, 1)
+    // A new physical revision must be checked again, not served from cache.
+    await manager.riskFor('s1', null, 'rev-2'); assert.equal(coldReads, 2)
+    // Readable live state: one fold per event count, including newly appended events.
+    const second = conversation()
+    const archived = t.hub.createSaveRequest('s2', { databaseId: db.id, turns: [1] })
+    await t.hub.archiveRequest('s2', archived.id, async () => ({ header: {}, events: second }))
+    const liveEvents = [...second]
+    live = { get seq() { return liveEvents.length }, snapshotEvents() { liveReads++; return liveEvents } }
+    const before = coldReads
+    r = await manager.riskFor('s2'); assert.equal(r.last_seq, 10); assert.equal(liveReads, 1)
+    r = await manager.riskFor('s2'); assert.equal(r.last_seq, 10); assert.equal(liveReads, 1, 'unchanged live sequence is cached')
+    liveEvents.push({ type: 'assistant/message', seq: 11, time: Date.now() + 60000 })
+    r = await manager.riskFor('s2'); assert.equal(r.last_seq, 11); assert.equal(r.code, 'NEW_CONTENT_AFTER_SAVE'); assert.equal(liveReads, 2, 'append invalidates via live seq, not stale disk mtime')
+    assert.equal(coldReads, before, 'live event view avoids cold full-log decoding')
+    // An uncertain read is retryable, never cached as a clean result.
+    const broken = t.hub.createSaveRequest('broken', { databaseId: db.id, turns: [1] })
+    await t.hub.archiveRequest('broken', broken.id, async () => ({ header: {}, events: second }))
+    coldFailure = true
+    r = await manager.riskFor('broken', null, 'rev-x'); assert.equal(r.code, 'ACTIVITY_UNKNOWN')
+    r = await manager.riskFor('broken', null, 'rev-x'); assert.equal(r.code, 'ACTIVITY_UNKNOWN'); assert.equal(coldReads, before + 2)
+  } finally { t.close() }
+})
+
 test('organize/write is preview-only until user confirms, then force-backs up and applies atomically', async () => {
   const t = setup('write')
   try {
@@ -222,7 +271,7 @@ test('organize/write is preview-only until user confirms, then force-backs up an
   } finally { t.close() }
 })
 
-test('trust mode is per conversation, backs up every automatic write, and rejects delete from another conversation', async () => {
+test('trust mode is per conversation, reuses that conversation recovery point, and rejects delete from another conversation', async () => {
   const t = setup('trust')
   try {
     const db = t.hub.createDatabase({ name: '信任测试' }); const events = conversation()
@@ -237,7 +286,8 @@ test('trust mode is per conversation, backs up every automatic write, and reject
     const before = t.hub.catalog.listBackups().length
     const auto = t.hub.proposeWrite('s1', { database_code: db.code, action: 'upsert', entries: [{ round_id: rid, kind: 'fact', title: '部署工具', content: 'Docker Compose 是编排工具' }], reason: '补充事实' })
     assert.equal(auto.applied, true); assert.equal(auto.trusted_mode, true); assert.equal(auto.operation.backup_id != null, true)
-    assert.equal(t.hub.catalog.listBackups().length, before + 1)
+    assert.equal(t.hub.catalog.listBackups().length, before)
+    assert.equal(auto.operation.backup_id, confirmed.backup_id, 'later automatic writes reuse the conversation baseline')
     const entries = t.hub.store(db.id).listRoundEntries(rid); assert.equal(entries.filter((e) => e.status === 'active').length, 2)
     // A different conversation cannot soft-delete entries created from s1.
     assert.throws(() => t.hub.proposeWrite('s2', { database_code: db.code, action: 'delete', entry_ids: [entries[0].id] }), (e) => e.code === 'CROSS_SESSION_DELETE')
@@ -282,7 +332,7 @@ test('automatic mode only archives events at/after its per-session effective pos
   } finally { t.close() }
 })
 
-test('one batch confirmation applies multiple pending writes with a separate verified backup per item', async () => {
+test('one batch confirmation applies multiple pending writes under one verified conversational recovery point', async () => {
   const t = setup('batch')
   try {
     const db = t.hub.createDatabase({ name: '批量确认库' })
@@ -322,9 +372,9 @@ test('one batch confirmation applies multiple pending writes with a separate ver
     assert.deepEqual({ total: done.total, applied: done.applied, failed: done.failed, skipped: done.skipped }, { total: 3, applied: 3, failed: 0, skipped: 0 })
     assert.deepEqual(done.results.map((r) => r.id), ids)
     assert.ok(done.results.every((r) => r.applied === true && r.status === 'applied' && r.skipped === false && r.backup_id))
-    assert.equal(new Set(done.results.map((r) => r.backup_id)).size, 3)
+    assert.equal(new Set(done.results.map((r) => r.backup_id)).size, 1)
     const backups = t.hub.catalog.listBackups()
-    assert.equal(backups.length, 3)
+    assert.equal(backups.length, 1)
     for (const result of done.results) {
       const backup = backups.find((b) => b.id === result.backup_id)
       assert.ok(backup); assert.equal(existsSync(backup.path), true)
@@ -347,7 +397,7 @@ test('one batch confirmation applies multiple pending writes with a separate ver
     assert.equal(again.results[0].id, ids[0]); assert.equal(again.results[0].skipped, true); assert.equal(again.results[0].applied, true)
     assert.equal(again.results[1].id, late.id); assert.equal(again.results[1].applied, true)
     assert.equal(t.hub.catalog.getOperation(ids[0]).backup_id, done.results.find((r) => r.id === ids[0]).backup_id)
-    assert.equal(t.hub.catalog.listBackups().length, 4)
+    assert.equal(t.hub.catalog.listBackups().length, 1)
     assert.equal(t.hub.store(db.id).listRoundEntries(r2).length, 2)
 
     // Turning on per-conversation trust as part of a batch affects only that conversation and still backs up.
@@ -363,11 +413,11 @@ test('one batch confirmation applies multiple pending writes with a separate ver
       entries: [{ round_id: r2, kind: 'fact', title: '信任后的自动事实', content: '之后仍先备份再写入。' }],
     })
     assert.equal(automatic.applied, true); assert.equal(automatic.trusted_mode, true); assert.ok(automatic.operation.backup_id)
-    assert.equal(t.hub.catalog.listBackups().length, 6)
+    assert.equal(t.hub.catalog.listBackups().length, 1)
   } finally { t.close() }
 })
 
-test('a failed item in a batch keeps its backup and error without rolling back other successful writes', async () => {
+test('a failed item in a batch keeps its shared recovery-point link and error without rolling back successful writes', async () => {
   const t = setup('batch-partial')
   try {
     const db = t.hub.createDatabase({ name: '部分失败库' })
@@ -389,7 +439,8 @@ test('a failed item in a batch keeps its backup and error without rolling back o
     const stored = t.hub.catalog.getOperation(bad.id)
     assert.equal(stored.status, 'failed'); assert.equal(stored.backup_id, failed.backup_id); assert.match(stored.error, /rd_missing|不存在/)
     const backups = t.hub.catalog.listBackups()
-    assert.equal(backups.length, 3)
+    assert.equal(backups.length, 1)
+    assert.ok(report.results.every((r) => r.backup_id === failed.backup_id), 'one conversation shares one baseline')
     assert.ok(backups.every((b) => existsSync(b.path)))
     const titles = t.hub.store(db.id).listRoundEntries(rid).map((e) => e.title).sort()
     assert.deepEqual(titles, ['先写的好条目', '后写的好条目'])
@@ -460,10 +511,10 @@ test('HTTP batch confirmation checks session ownership and applies all selected 
     const answer = await j('POST', '/operations/confirm-batch', { session_id: 's1', ids: [op1.id, op2.id], trust_mode: false })
     assert.equal(answer.ok, true); assert.equal(answer.applied, 2); assert.equal(answer.failed, 0); assert.equal(answer.results.length, 2)
     assert.ok(answer.results.every((r) => r.status === 'applied' && r.backup_id))
-    assert.equal(t.hub.catalog.listBackups().length, 2)
+    assert.equal(t.hub.catalog.listBackups().length, 1)
     assert.equal(t.hub.store(db.id).listRoundEntries(rid).length, 2)
     const replay = await j('POST', '/operations/confirm-batch', { session_id: 's1', ids: [op1.id, op2.id] })
     assert.equal(replay.applied, 0); assert.equal(replay.skipped, 2)
-    assert.equal(t.hub.catalog.listBackups().length, 2)
+    assert.equal(t.hub.catalog.listBackups().length, 1)
   } finally { t.close() }
 })

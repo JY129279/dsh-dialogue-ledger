@@ -11,19 +11,36 @@ import { readHostSession } from './tools.js'
 import { LedgerError } from './catalog.js'
 
 const ACTIVE_EVENT = new Set(['user/message', 'assistant/message', 'tool/call', 'tool/result'])
+const ACTIVITY_CONCURRENCY = 4
+const ACTIVITY_CACHE_LIMIT = 1000
+const UNCHECKED_ACTIVITY = Object.freeze({ readable: null, last_seq: null, last_activity_at: null, last_type: null })
 
-async function activityFor(ctx, sessionId) {
+function liveSessionFor(ctx, sessionId) {
   try {
+    return (ctx.get?.('sessions') ?? ctx.sessions)?.get?.(sessionId) ?? null
+  } catch { return null }
+}
+
+function foldActivity(events) {
+  let lastSeq = -1; let lastTime = 0; let lastType = ''
+  for (const e of events ?? []) {
+    if (!ACTIVE_EVENT.has(e?.type)) continue
+    if (e.type === 'user/message' && e.data?.source?.kind !== 'user') continue
+    if (!Number.isSafeInteger(e.seq)) continue
+    if (e.seq >= lastSeq) { lastSeq = e.seq; lastType = e.type }
+    if (Number.isFinite(e.time)) lastTime = Math.max(lastTime, e.time)
+  }
+  return { readable: true, last_seq: lastSeq, last_activity_at: lastTime || null, last_type: lastType || null }
+}
+
+async function activityFor(ctx, sessionId, live = liveSessionFor(ctx, sessionId)) {
+  try {
+    // A loaded session already exposes a reusable immutable snapshot. Prefer it
+    // over sessionQuery.readSession(), which reads, replays and deep-clones the
+    // whole log (including every tool result) just to tell us the last activity.
+    if (live && typeof live.snapshotEvents === 'function' && Number.isSafeInteger(live.seq)) return foldActivity(live.snapshotEvents(0, live.seq))
     const snap = await readHostSession(ctx, sessionId)
-    let lastSeq = -1; let lastTime = 0; let lastType = ''
-    for (const e of snap.events ?? []) {
-      if (!ACTIVE_EVENT.has(e?.type)) continue
-      if (e.type === 'user/message' && e.data?.source?.kind !== 'user') continue
-      if (!Number.isSafeInteger(e.seq)) continue
-      if (e.seq >= lastSeq) { lastSeq = e.seq; lastType = e.type }
-      if (Number.isFinite(e.time)) lastTime = Math.max(lastTime, e.time)
-    }
-    return { readable: true, last_seq: lastSeq, last_activity_at: lastTime || null, last_type: lastType || null }
+    return foldActivity(snap.events)
   } catch (e) { return { readable: false, error: e.message } }
 }
 
@@ -34,15 +51,47 @@ export class ConversationManager {
     // or browser overlay is registered: the unified ledger UI owns all entries.
     this.runtime = prune.createEmbeddedRuntime(ctx, { backup: true })
     this.stopRuntime = () => {}
+    // Activity is a pure fold over the immutable event log. Cold logs only need
+    // rereading when their footprint revision changes; loaded logs are keyed by
+    // the host's monotonic event count, so an appended event is never hidden by
+    // a stale on-disk mtime. Failures are not cached and remain retryable.
+    this.activityCache = new Map()
+    this.diagnostics = { activity_reads: 0, activity_cache_hits: 0 }
   }
 
   /** Install compressed-read interception, automatic scheduling and agent lifecycle tracking. */
   startRuntime() { this.stopRuntime = this.runtime.start?.() ?? (() => {}); return this.stopRuntime }
   stop() { try { this.stopRuntime() } finally { this.stopRuntime = () => {} } }
 
-  async riskFor(sessionId, activity = null) {
+  async #activity(sessionId, revision) {
+    const live = liveSessionFor(this.ctx, sessionId)
+    const token = live
+      ? (Number.isSafeInteger(live.seq) ? `live:${live.seq}` : null)
+      : (typeof revision === 'string' && revision ? `file:${revision}` : null)
+    const cached = token ? this.activityCache.get(sessionId) : null
+    if (cached?.token === token) {
+      this.activityCache.delete(sessionId); this.activityCache.set(sessionId, cached)
+      this.diagnostics.activity_cache_hits++
+      return cached.activity
+    }
+    this.diagnostics.activity_reads++
+    const activity = await activityFor(this.ctx, sessionId, live)
+    if (token && activity.readable === true) {
+      this.activityCache.delete(sessionId)
+      this.activityCache.set(sessionId, { token, activity })
+      if (this.activityCache.size > ACTIVITY_CACHE_LIMIT) this.activityCache.delete(this.activityCache.keys().next().value)
+    }
+    return activity
+  }
+
+  async riskFor(sessionId, activity = null, revision = null) {
     const archive = this.hub.catalog.archiveState(sessionId)
-    const act = activity ?? await activityFor(this.ctx, sessionId)
+    // Only an apparently clean A record needs the expensive event-log check.
+    // B, pending and failed records are already classified by the catalog;
+    // opening every native conversation here previously made first paint
+    // scale with the total size of all local logs rather than with saved ones.
+    const needsActivity = archive.ever_saved && archive.failed === 0 && archive.pending === 0
+    const act = activity ?? (needsActivity ? await this.#activity(sessionId, revision) : UNCHECKED_ACTIVITY)
     let level = 'safe'; let code = 'SAFE_ARCHIVED'; let reason = '该会话曾成功录入，上次录入后未发现新的对话内容。'
     if (archive.failed > 0) { level = 'uncertain'; code = 'ARCHIVE_FAILED'; reason = `有 ${archive.failed} 个保存请求失败，原始会话删除后这些内容可能无法恢复。` }
     else if (archive.pending > 0) { level = 'uncertain'; code = 'ARCHIVE_PENDING'; reason = `有 ${archive.pending} 个保存请求尚未完成，不能视为已安全留存。` }
@@ -54,16 +103,42 @@ export class ConversationManager {
     return { ...archive, ...act, level, code, reason, requires_ack: level !== 'safe', default_action: level === 'safe' ? 'allow' : 'warn' }
   }
 
-  async list({ includeArchived = true } = {}) {
+  async #rows() {
     let rows
     try { rows = await prune.listSessions(this.ctx) } catch (e) { throw new LedgerError('MANAGER_LIST_FAILED', `无法读取会话存储：${e.message}`, 500) }
-    const out = []
-    for (const row of rows) {
-      if (!includeArchived && row.archived) continue
-      const risk = await this.riskFor(row.id)
-      out.push({ id: row.id, title: row.title || '未命名对话', workspace: row.workspace, archived: row.archived === true, pinned: row.pinned === true, running: row.running === true, bytes: row.bytes ?? 0, mtime: row.mtime ?? null, compressed: row.compressed === true, risk })
+    return rows
+  }
+
+  async #listFromRows(rows, includeArchived) {
+    const wanted = rows.filter((row) => includeArchived || !row.archived)
+    const out = new Array(wanted.length)
+    let cursor = 0
+    const worker = async () => {
+      while (cursor < wanted.length) {
+        const index = cursor++; const row = wanted[index]
+        const risk = await this.riskFor(row.id, null, row.revision ?? null)
+        out[index] = { id: row.id, title: row.title || '未命名对话', workspace: row.workspace, archived: row.archived === true, pinned: row.pinned === true, running: row.running === true, bytes: row.bytes ?? 0, mtime: row.mtime ?? null, compressed: row.compressed === true, risk }
+      }
     }
+    // Bounded: only clean A records need the activity check, and at most a few
+    // cold logs are decoded at once. Result order remains the storage listing order.
+    await Promise.all(Array.from({ length: Math.min(ACTIVITY_CONCURRENCY, wanted.length) }, worker))
     return out
+  }
+
+  async list({ includeArchived = true } = {}) {
+    return this.#listFromRows(await this.#rows(), includeArchived)
+  }
+
+  /** One filesystem listing feeds both the shared UI inventory and maintenance. */
+  async inventory({ includeArchived = true } = {}) {
+    const started = performance.now()
+    const rows = await this.#rows()
+    const [sessions, maintenance] = await Promise.all([
+      this.#listFromRows(rows, includeArchived),
+      this.maintenanceOverview(rows),
+    ])
+    return { sessions, maintenance, diagnostics: { ...this.diagnostics, total: rows.length, duration_ms: Math.round(performance.now() - started) } }
   }
 
   async delete(sessionId, { acknowledged = false, backup = true, allowRunning = false } = {}) {
@@ -99,10 +174,10 @@ export class ConversationManager {
   // separate from delete/archive/pin, whose only public path is the guarded
   // manager above. All advanced local calls use the same per-home mutation
   // queue as deletion, so a compression cannot race a guarded delete.
-  async maintenanceOverview() {
+  async maintenanceOverview(localRows = null) {
     const runtime = this.runtime
     const [local, settings, remote, restart] = await Promise.all([
-      prune.listSessions(this.ctx),
+      localRows ?? prune.listSessions(this.ctx),
       runtime.maintenance.settings(),
       runtime.sources.list(),
       runtime.restart.status(),

@@ -8,6 +8,7 @@ const id = (prefix) => `${prefix}_${randomBytes(6).toString('hex')}`
 const clean = (v, max = 240) => String(v ?? '').replace(/\s+/g, ' ').trim().slice(0, max)
 const json = (v) => JSON.stringify(v ?? null)
 const parse = (v, fallback) => { try { return v == null ? fallback : JSON.parse(v) } catch { return fallback } }
+export const BACKUP_ENTRY_BATCH = 20
 
 export class LedgerError extends Error {
   constructor(code, message, status = 400, details = null) {
@@ -104,6 +105,7 @@ export class LedgerCatalog {
         status TEXT NOT NULL DEFAULT 'queued' CHECK (status IN ('queued','screening','organizing','awaiting_confirmation','applied','completed','partial','rejected','cancelled','failed')),
         total_rounds INTEGER NOT NULL DEFAULT 0, screened_at INTEGER, error TEXT,
         executor TEXT, subagent_id TEXT, subagent_name TEXT,
+        auto_apply INTEGER NOT NULL DEFAULT 0, review_started_at INTEGER,
         created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL
       );
       CREATE INDEX IF NOT EXISTS idx_curation_runs_status ON curation_runs(status, created_at);
@@ -129,6 +131,9 @@ export class LedgerCatalog {
         if (!columns.has(column)) this.db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} TEXT`)
       }
     }
+    const runColumns = new Set(this.db.prepare('PRAGMA table_info(curation_runs)').all().map((col) => col.name))
+    if (!runColumns.has('auto_apply')) this.db.exec('ALTER TABLE curation_runs ADD COLUMN auto_apply INTEGER NOT NULL DEFAULT 0')
+    if (!runColumns.has('review_started_at')) this.db.exec('ALTER TABLE curation_runs ADD COLUMN review_started_at INTEGER')
   }
 
   close() { try { this.db.close() } catch {} }
@@ -139,6 +144,15 @@ export class LedgerCatalog {
   }
   setSetting(key, value) {
     this.db.prepare('INSERT INTO settings(key,value) VALUES (?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value').run(key, json(value))
+  }
+  getBackupPolicy() {
+    const saved = this.getSetting('backup_policy', null)
+    return { mode: saved?.mode === 'entries' ? 'entries' : 'conversation', entry_batch: BACKUP_ENTRY_BATCH }
+  }
+  setBackupPolicy({ mode }) {
+    if (!['conversation', 'entries'].includes(mode)) throw new LedgerError('BAD_BACKUP_POLICY', '备份方式只能是每个对话一份或每 20 条知识一份')
+    this.setSetting('backup_policy', { mode })
+    return this.getBackupPolicy()
   }
 
   listFolders() {
@@ -359,6 +373,13 @@ export class LedgerCatalog {
       .run(status, json(result), error == null ? null : String(error).slice(0, 2000), backupId, appliedAt, oid)
     return this.getOperation(oid)
   }
+  /** AI dedup review may narrow a still-pending proposal before it is applied; history rows are never rewritten. */
+  revisePendingOperation(oid, { summary, preview, payload }) {
+    const result = this.db.prepare("UPDATE operations SET summary=?, preview_json=?, payload_json=? WHERE id=? AND status='pending'")
+      .run(clean(summary, 1000), JSON.stringify(preview ?? null), JSON.stringify(payload ?? null), String(oid ?? ''))
+    if (result.changes !== 1) throw new LedgerError('OPERATION_NOT_PENDING', '只能修订尚未应用的整理预览', 409)
+    return this.getOperationRaw(oid)
+  }
 
   listBackups({ databaseId = null, limit = 100 } = {}) {
     return databaseId
@@ -381,6 +402,16 @@ export class LedgerCatalog {
   }
   oldestBackupCreatedAt() {
     return this.db.prepare('SELECT MIN(created_at) AS oldest FROM backups').get()?.oldest ?? null
+  }
+  /** Successful writes linked to one recovery point, used by the 20-entry cadence. */
+  backupUsage(backupId) {
+    const rows = this.db.prepare("SELECT result_json FROM operations WHERE backup_id=? AND status='applied'").all(String(backupId ?? ''))
+    let entries = 0
+    for (const row of rows) {
+      const result = parse(row.result_json, null)
+      if (Array.isArray(result?.entry_ids)) entries += result.entry_ids.length
+    }
+    return { operations: rows.length, entries }
   }
 
   markArchived(sessionId, databaseId, seq, at = now(), rounds = 1) {
@@ -428,9 +459,13 @@ export class LedgerCatalog {
     return this.getJob(id)
   }
   requeueInterruptedJobs() { return this.db.prepare("UPDATE organizer_jobs SET status = 'queued', error = NULL, executor = NULL, subagent_id = NULL, subagent_name = NULL, updated_at = ? WHERE status = 'running'").run(now()).changes }
+  /** 2.3.x passed maxDepth:0, which DSH correctly rejects for a top-level parent. Recover only that known infrastructure failure. */
+  requeueLegacyDepthFailures() {
+    return this.db.prepare("UPDATE organizer_jobs SET status = 'queued', error = NULL, executor = NULL, subagent_id = NULL, subagent_name = NULL, updated_at = ? WHERE status = 'failed' AND error LIKE '%subagent depth 1 exceeds maxDepth 0%' AND source IN ('auto','manual_round')").run(now()).changes
+  }
 
   // ── AI screening / curated ingestion ──────────────────────────────────────
-  createCurationRun({ sessionId, databaseId, title = '', goal = '' }) {
+  createCurationRun({ sessionId, databaseId, title = '', goal = '', autoApply = false }) {
     const db = this.getDatabase(databaseId)
     if (!db) throw new LedgerError('DATABASE_NOT_FOUND', '目标数据库不存在', 404)
     if (typeof sessionId !== 'string' || !sessionId.trim()) throw new LedgerError('SESSION_REQUIRED', '请选择要交给 AI 筛选的对话')
@@ -438,8 +473,8 @@ export class LedgerCatalog {
     const active = this.db.prepare("SELECT id FROM curation_runs WHERE session_id=? AND database_id=? AND status IN ('queued','screening','organizing','awaiting_confirmation') LIMIT 1").get(sid, db.id)
     if (active) throw new LedgerError('CURATION_ACTIVE', '该对话已有一项正在筛选、整理或等待确认的任务；请先处理或取消它', 409)
     const rid = id('cur'); const t = now()
-    this.db.prepare('INSERT INTO curation_runs(id,session_id,session_title,database_id,goal,status,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?)')
-      .run(rid, sid, clean(title, 240), db.id, clean(goal, 1200), 'queued', t, t)
+    this.db.prepare('INSERT INTO curation_runs(id,session_id,session_title,database_id,goal,status,auto_apply,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?)')
+      .run(rid, sid, clean(title, 240), db.id, clean(goal, 1200), 'queued', autoApply ? 1 : 0, t, t)
     return this.getCurationRun(rid)
   }
   getCurationRun(id) {
@@ -464,9 +499,13 @@ export class LedgerCatalog {
     const error = patch.error === undefined ? current.error : (patch.error == null ? null : String(patch.error).slice(0, 2000))
     const title = patch.session_title === undefined ? current.session_title : clean(patch.session_title, 240)
     const value = (key) => patch[key] === undefined ? current[key] : patch[key]
-    this.db.prepare('UPDATE curation_runs SET session_title=?, status=?, total_rounds=?, screened_at=?, error=?, executor=?, subagent_id=?, subagent_name=?, updated_at=? WHERE id=?')
-      .run(title, status, total, screenedAt, error, value('executor'), value('subagent_id'), value('subagent_name'), now(), current.id)
+    this.db.prepare('UPDATE curation_runs SET session_title=?, status=?, total_rounds=?, screened_at=?, error=?, executor=?, subagent_id=?, subagent_name=?, review_started_at=?, updated_at=? WHERE id=?')
+      .run(title, status, total, screenedAt, error, value('executor'), value('subagent_id'), value('subagent_name'), value('review_started_at'), now(), current.id)
     return this.getCurationRun(current.id)
+  }
+  /** Atomically claim the single final audit of a one-click run. */
+  claimCurationReview(runId, at = now()) {
+    return this.db.prepare("UPDATE curation_runs SET review_started_at=?, updated_at=? WHERE id=? AND auto_apply=1 AND status='organizing' AND review_started_at IS NULL").run(at, at, String(runId ?? '')).changes === 1
   }
   listCurationItems(runId) {
     return this.db.prepare('SELECT * FROM curation_items WHERE run_id=? ORDER BY turn_no ASC').all(String(runId ?? ''))
@@ -492,6 +531,7 @@ export class LedgerCatalog {
   requeueInterruptedCurations() {
     const t = now()
     this.db.prepare("UPDATE curation_items SET status='queued', error=NULL, executor=NULL, subagent_id=NULL, subagent_name=NULL, updated_at=? WHERE status='running' AND decision='keep'").run(t)
+    this.db.prepare("UPDATE curation_runs SET review_started_at=NULL, updated_at=? WHERE auto_apply=1 AND status='organizing'").run(t)
     return this.db.prepare("UPDATE curation_runs SET status='queued', error=NULL, executor=NULL, subagent_id=NULL, subagent_name=NULL, updated_at=? WHERE status='screening'").run(t).changes
   }
 }

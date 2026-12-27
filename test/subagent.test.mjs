@@ -31,6 +31,10 @@ function fakeSubagents(handler, { limit = 8 } = {}) {
     capacityOf(agent) { assert.equal(agent, root); return { running: state.forceBusy ? limit : active, limit: state.limit } },
     async startActivation(request) {
       calls.push(request)
+      // Mirror DSH's absolute depth cap: a top-level parent's child is depth 1.
+      if (request.maxDepth !== undefined && 1 > request.maxDepth) {
+        const error = new Error(`subagent depth 1 exceeds maxDepth ${request.maxDepth}`); error.code = 'DEPTH_EXCEEDED'; throw error
+      }
       if (state.rejectCapacity) {
         state.rejectCapacity = false
         const error = new Error('当前子代理数量已达上限'); error.code = 'ACTIVATION_LIMIT_REACHED'; throw error
@@ -95,7 +99,7 @@ test('auto mode really delegates automatic organization to a DSH subagent and st
     assert.equal(t.directCalls.length, 0, 'auto mode must not bypass the available subagent with a direct call')
     assert.equal(sub.calls.length, 2, 'each completed round gets its own child session')
     const request = sub.calls[0]
-    assert.equal(request.provider, 'spawn'); assert.equal(request.delivery, 'caller'); assert.equal(request.maxDepth, 0)
+    assert.equal(request.provider, 'spawn'); assert.equal(request.delivery, 'caller'); assert.equal(Object.hasOwn(request, 'maxDepth'), false, 'omit the absolute depth cap so a top-level parent may start its depth-1 worker')
     assert.equal(request.parent, sub.root); assert.equal(request.label, '逐语对话整理')
     assert.equal(request.agentOptions.provider, 'mock-provider'); assert.equal(request.agentOptions.model, 'mock-model')
     assert.deepEqual(request.outputSchema, ORGANIZATION_OUTPUT_SCHEMA)
@@ -131,7 +135,7 @@ test('subagent mode runs screening and each kept round in separate child session
     const run = t.hub.catalog.createCurationRun({ sessionId: 's1', databaseId: t.db.id, title: '格式偏好讨论', goal: '只保留长期偏好' })
     await t.organizer.runOnce()
     assert.equal(t.directCalls.length, 0); assert.equal(sub.calls.length, 2)
-    assert.ok(sub.calls.every((request) => request.delivery === 'caller' && request.parent === sub.root && request.maxDepth === 0))
+    assert.ok(sub.calls.every((request) => request.delivery === 'caller' && request.parent === sub.root && !Object.hasOwn(request, 'maxDepth')))
     assert.match(sub.calls[0].prompt[0].text, /子代理执行约束/); assert.match(sub.calls[0].prompt[0].text, /只保留长期偏好/)
     assert.deepEqual(sub.calls[0].outputSchema, SCREENING_OUTPUT_SCHEMA)
     assert.deepEqual(sub.calls[1].outputSchema, ORGANIZATION_OUTPUT_SCHEMA)
