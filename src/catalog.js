@@ -166,6 +166,27 @@ export class LedgerCatalog {
     this.setSetting('backup_policy', { mode })
     return this.getBackupPolicy()
   }
+  /**
+   * Global default for conversations created after the user turns this on:
+   * new conversations start with AI access to every database. Stored `since`
+   * is the moment the switch was turned on, so older conversations (which may
+   * have had access revoked by the user) are never re-enabled.
+   */
+  getNewSessionAccess() {
+    const saved = this.getSetting('new_session_access', null)
+    const since = Number(saved?.since)
+    const enabled = saved?.enabled === true && Number.isFinite(since)
+    return { enabled, since: enabled ? since : null }
+  }
+  setNewSessionAccess(enabled) {
+    const on = enabled === true
+    const since = on ? now() : null
+    this.setSetting('new_session_access', { enabled: on, since })
+    return this.getNewSessionAccess()
+  }
+  hasSessionPolicy(sessionId) {
+    return Boolean(this.db.prepare('SELECT 1 AS present FROM session_policies WHERE session_id = ?').get(sessionId))
+  }
 
   listFolders() {
     return this.db.prepare('SELECT * FROM folders ORDER BY parent_id IS NOT NULL, parent_id, sort_order, name').all().map((r) => ({ ...r, keywords: parse(r.keywords_json, []) }))

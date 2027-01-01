@@ -62,6 +62,23 @@ export function apply(ctx, config = {}) {
     if (typeof off === 'function') disposers.push(off)
   }
 
+  // New conversations start with database access when the user turned on the
+  // global default. Background subagent sessions are not user conversations and
+  // are skipped; `createdAt` keeps pre-existing conversations from being re-enabled.
+  const offCreated = ctx.on('session/created', (session) => {
+    try {
+      const header = session?.header ?? {}
+      const id = session?.id ?? header.id
+      if (!id || header.origin === 'subagent') return
+      const createdAt = Number(header.createdAt)
+      if (!Number.isFinite(createdAt)) return
+      hub.applyNewSessionDefault(String(id), createdAt)
+    } catch (error) {
+      console.error(`[dialogue-ledger] 新对话默认访问应用失败：${String(error?.message ?? error)}`)
+    }
+  })
+  if (typeof offCreated === 'function') disposers.push(offCreated)
+
   for (const definition of createLedgerTools({ ctx, hub, config: settings })) {
     const off = ctx.tools.register(definition)
     if (typeof off === 'function') disposers.push(off)

@@ -88,3 +88,17 @@ test('主动搜索重试时清除上一次的请求错误', () => {
   assert.ok(runSearch, '应能定位主动搜索函数')
   assert.match(runSearch, /setSearching\(true\); setError\(''\); try /, '开始搜索时清除旧的错误提示')
 })
+
+test('新对话界面的新会话行提供逐语数据库的小拨钮', () => {
+  const sw = functionSource('LedgerHeroSwitch', 'LedgerConversationView')
+  assert.match(sw, /api\('\/session-switch\?session_id='/)
+  assert.match(sw, /api\('\/session-switch', \{ method: 'POST'/)
+  assert.match(sw, /small: true/, '只渲染一个小开关，不渲染整行说明')
+  assert.match(sw, /label: '逐语数据库：在此对话启用'/)
+  assert.match(source, /ctx\.slots\.inject\('conversation\.hero\.options'/)
+  assert.match(source, /id: 'dialogue-ledger-session-switch'/)
+  assert.match(source, /LedgerHeroSwitch/)
+  assert.ok(!source.includes('conversation.input.dock'), '不再占用输入框上方的整行')
+  assert.ok(!source.includes('.dlx-dock'), '旧的常驻条样式已移除')
+  assert.match(rule('.dlx-switch.mini'), /width:26px;height:15px/)
+})

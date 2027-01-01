@@ -15,7 +15,13 @@ window.__ModuleLoader__.load({
     }
     const CSS = `
     /* Local accessible accent: the host brand token is a light foreground in this theme, not a white-text button fill. */
-    .dlx-root,.dlx-modal{--dlx-accent:#22d3ee;--dlx-accent-fill:#0e7490;--dlx-accent-deep:#155e75;--dlx-accent-ink:#67e8f9}
+    .dlx-root,.dlx-modal,.dlx-hero-switch{--dlx-accent:#22d3ee;--dlx-accent-fill:#0e7490;--dlx-accent-deep:#155e75;--dlx-accent-ink:#67e8f9}
+.dlx-hero-switch{display:inline-flex;align-items:center;gap:5px;height:24px;padding:0 2px;font-size:11px;line-height:1;color:var(--dsw-alias-label-secondary);white-space:nowrap;user-select:none;vertical-align:middle}
+.dlx-hero-switch-label{font-size:11px;line-height:1}
+.dlx-hero-switch-err{display:inline-flex;align-items:center;justify-content:center;width:14px;height:14px;border-radius:50%;background:var(--dsw-alias-state-error-primary);color:#fff;font-size:10px;font-weight:700;cursor:help}
+.dlx-switch.mini{width:26px;height:15px}
+.dlx-switch.mini:after{top:2px;left:2px;width:9px;height:9px;border-radius:50%;background:#b8c0c8}
+.dlx-switch.mini[aria-checked=true]:after{left:13px;background:#f0fdff}
 .dlx-chip.action{appearance:none;cursor:pointer;font:inherit;font-size:12px;line-height:inherit;color:var(--dsw-alias-label-primary)}
 .dlx-chip.action:hover{border-color:var(--dlx-accent);background:color-mix(in srgb,var(--dlx-accent-fill) 22%,var(--dsw-alias-bg-layer-2));color:var(--dlx-accent-ink)}
 .dlx-chip.action:focus-visible{outline:2px solid #67e8f9;outline-offset:2px}
@@ -26,7 +32,7 @@ window.__ModuleLoader__.load({
 .dlx-btn.primary:active:not(:disabled){background:var(--dlx-accent-deep);border-color:#22d3ee}
 .dlx-btn.primary:focus-visible{outline:2px solid #67e8f9;outline-offset:2px}.dlx-btn.danger{color:var(--dsw-alias-state-error-primary);border-color:color-mix(in srgb,var(--dsw-alias-state-error-primary) 45%,var(--dsw-alias-border-l1))}.dlx-btn.sm{padding:3px 8px;font-size:12px;border-radius:6px}.dlx-btn.ghost{border-color:transparent;background:transparent}.dlx-card{border:1px solid var(--dsw-alias-border-l1);border-radius:12px;background:var(--dsw-alias-bg-layer-1);padding:14px}.dlx-row{display:flex;gap:8px;align-items:center;flex-wrap:wrap}.dlx-grow{flex:1 1 160px;min-width:0}.dlx-sub{color:var(--dsw-alias-label-secondary);font-size:13px}.dlx-cap{color:var(--dsw-alias-label-caption);font-size:12px}.dlx-chip{display:inline-flex;align-items:center;border:1px solid var(--dsw-alias-border-l1);border-radius:999px;padding:1px 8px;font-size:12px;background:var(--dsw-alias-bg-layer-2);white-space:nowrap}.dlx-chip.A{color:var(--dlx-accent-ink);border-color:color-mix(in srgb,var(--dlx-accent) 55%,var(--dsw-alias-border-l1));background:color-mix(in srgb,var(--dlx-accent-fill) 22%,var(--dsw-alias-bg-layer-2))}.dlx-chip.B{color:var(--dsw-alias-state-warn-primary)}.dlx-chip.ok{color:var(--dsw-alias-state-success-primary)}.dlx-chip.err{color:var(--dsw-alias-state-error-primary)}.dlx-input,.dlx-select,.dlx-area{width:100%;border:1px solid var(--dsw-alias-border-l2);border-radius:8px;padding:7px 9px;background:var(--dsw-alias-bg-layer-1);color:var(--dsw-alias-label-primary);font:inherit;font-size:13px}.dlx-area{min-height:64px;resize:vertical}.dlx-pre{white-space:pre-wrap;overflow-wrap:anywhere;background:var(--dsw-alias-bg-layer-2);border:1px solid var(--dsw-alias-border-l1);border-radius:9px;padding:10px;font:12px/1.55 ui-monospace,SFMono-Regular,Consolas,monospace;max-height:360px;overflow:auto;margin:6px 0}.dlx-modal{position:fixed;inset:0;z-index:2147482000;background:rgba(0,0,0,.48);display:flex;align-items:center;justify-content:center;padding:24px;color:var(--dsw-alias-label-primary);font:14px/1.55 system-ui,sans-serif}.dlx-panel{background:var(--dsw-alias-bg-layer-1);border:1px solid var(--dsw-alias-border-l2);border-radius:14px;max-width:calc(100vw - 32px);max-height:calc(100vh - 32px);overflow:auto;padding:18px;box-shadow:0 20px 70px rgba(0,0,0,.35);width:560px}.dlx-panel.wide{width:min(1280px,100%);max-width:100%;min-width:0;height:88vh;max-height:100%;display:flex;flex-direction:column;padding:0;overflow:hidden}.dlx-overbody{flex:1 1 auto;min-width:0;min-height:0;overflow:auto;overscroll-behavior:contain;display:grid;grid-template-columns:300px minmax(0,1fr);gap:16px;padding:16px}
 .dlx-tabbody{flex:1 1 auto;min-width:0;min-height:0;overflow:auto;overscroll-behavior:contain;scrollbar-gutter:stable}
-.dlx-tabcontent{min-width:0;padding:16px;overflow-wrap:anywhere}.dlx-tree{display:grid;gap:2px;align-content:start}.dlx-node{display:flex;align-items:center;gap:6px;border-radius:7px;padding:4px 6px;cursor:pointer;font-size:13px;user-select:none;border:1px solid transparent}.dlx-node:hover{background:var(--dsw-alias-bg-layer-2)}.dlx-node.on{background:color-mix(in srgb,var(--dlx-accent-fill) 26%,var(--dsw-alias-bg-layer-1));border-color:color-mix(in srgb,var(--dlx-accent) 45%,var(--dsw-alias-border-l1))}.dlx-node.drop{outline:2px dashed var(--dlx-accent);outline-offset:-2px}.dlx-dot{width:7px;height:7px;border-radius:50%;background:var(--dsw-alias-label-caption);flex:none}.dlx-dot.on{background:var(--dsw-alias-state-success-primary)}.dlx-tabs{display:flex;flex:none;gap:4px;min-width:0;overflow-x:auto;overflow-y:hidden;border-bottom:1px solid var(--dsw-alias-border-l1);padding:0 16px;align-items:center}.dlx-tab{flex:0 0 auto;white-space:nowrap;border:0;background:transparent;color:var(--dsw-alias-label-secondary);padding:12px 10px;font:inherit;font-size:13px;cursor:pointer;border-bottom:2px solid transparent}.dlx-tab.on{color:var(--dsw-alias-label-primary);border-bottom-color:var(--dlx-accent);font-weight:600}.dlx-section{border-top:1px solid var(--dsw-alias-border-l1);padding-top:12px;margin-top:12px}.dlx-label{font-size:12px;color:var(--dsw-alias-label-secondary);display:block;margin-bottom:4px}.dlx-list{display:grid;gap:8px;min-width:0}.dlx-list>*{min-width:0}.dlx-hit{text-align:left;border:1px solid var(--dsw-alias-border-l1);border-radius:10px;background:var(--dsw-alias-bg-layer-1);padding:10px 12px;cursor:pointer;color:inherit;font:inherit}.dlx-hit:hover{border-color:var(--dsw-alias-border-l2);background:var(--dsw-alias-bg-layer-2)}.dlx-mono{font:12px ui-monospace,Consolas,monospace}.dlx-diff{border:1px solid var(--dsw-alias-border-l1);border-radius:10px;padding:10px;margin:8px 0}.dlx-dangerbox{border:1px solid color-mix(in srgb,var(--dsw-alias-state-error-primary) 40%,var(--dsw-alias-border-l1));border-radius:10px;padding:10px;background:color-mix(in srgb,var(--dsw-alias-state-error-primary) 7%,var(--dsw-alias-bg-layer-1))}.dlx-switch{width:34px;height:20px;border-radius:999px;border:1px solid var(--dsw-alias-border-l2);background:var(--dsw-alias-bg-layer-2);position:relative;padding:0;cursor:pointer;flex:none}.dlx-switch:after{content:'';position:absolute;top:2px;left:2px;width:14px;height:14px;border-radius:50%;background:var(--dsw-alias-label-caption);transition:left .12s}.dlx-switch[aria-checked=true]{background:var(--dlx-accent-fill);border-color:var(--dlx-accent)}.dlx-switch[aria-checked=true]:after{left:16px;background:#f0fdff}.dlx-modal.has-actions{flex-direction:column;gap:12px}.dlx-modal.has-actions .dlx-panel{max-width:100%;max-height:calc(100vh - 116px);max-height:calc(100dvh - 116px)}.dlx-modal-actions{width:560px;max-width:100%;display:flex;align-items:center;justify-content:flex-end;gap:10px;flex:none;padding:0 2px}.dlx-modal-actions .dlx-btn{padding:9px 16px;font-size:14px}.dlx-role-switch{display:inline-flex;align-items:center;gap:5px;color:inherit;background:transparent;border:0;padding:2px 4px;border-radius:6px;cursor:pointer;font:inherit;font-size:11px}.dlx-role-switch:hover{background:var(--dsw-alias-bg-layer-2)}.dlx-sidebtn{display:inline-flex;align-items:center;justify-content:center;gap:7px;border:0;background:transparent;color:inherit;border-radius:8px;padding:6px 8px;cursor:pointer;font:inherit;font-size:13px}.dlx-sidebtn:hover{background:var(--dsw-alias-bg-layer-2)}`
+.dlx-tabcontent{min-width:0;padding:16px;overflow-wrap:anywhere}.dlx-tree{display:grid;gap:2px;align-content:start}.dlx-node{display:flex;align-items:center;gap:6px;border-radius:7px;padding:4px 6px;cursor:pointer;font-size:13px;user-select:none;border:1px solid transparent}.dlx-node:hover{background:var(--dsw-alias-bg-layer-2)}.dlx-node.on{background:color-mix(in srgb,var(--dlx-accent-fill) 26%,var(--dsw-alias-bg-layer-1));border-color:color-mix(in srgb,var(--dlx-accent) 45%,var(--dsw-alias-border-l1))}.dlx-node.drop{outline:2px dashed var(--dlx-accent);outline-offset:-2px}.dlx-dot{width:7px;height:7px;border-radius:50%;background:var(--dsw-alias-label-caption);flex:none}.dlx-dot.on{background:var(--dsw-alias-state-success-primary)}.dlx-tabs{display:flex;flex:none;gap:4px;min-width:0;overflow-x:auto;overflow-y:hidden;border-bottom:1px solid var(--dsw-alias-border-l1);padding:0 16px;align-items:center}.dlx-tab{flex:0 0 auto;white-space:nowrap;border:0;background:transparent;color:var(--dsw-alias-label-secondary);padding:12px 10px;font:inherit;font-size:13px;cursor:pointer;border-bottom:2px solid transparent}.dlx-tab.on{color:var(--dsw-alias-label-primary);border-bottom-color:var(--dlx-accent);font-weight:600}.dlx-section{border-top:1px solid var(--dsw-alias-border-l1);padding-top:12px;margin-top:12px}.dlx-label{font-size:12px;color:var(--dsw-alias-label-secondary);display:block;margin-bottom:4px}.dlx-list{display:grid;gap:8px;min-width:0}.dlx-list>*{min-width:0}.dlx-hit{text-align:left;border:1px solid var(--dsw-alias-border-l1);border-radius:10px;background:var(--dsw-alias-bg-layer-1);padding:10px 12px;cursor:pointer;color:inherit;font:inherit}.dlx-hit:hover{border-color:var(--dsw-alias-border-l2);background:var(--dsw-alias-bg-layer-2)}.dlx-mono{font:12px ui-monospace,Consolas,monospace}.dlx-diff{border:1px solid var(--dsw-alias-border-l1);border-radius:10px;padding:10px;margin:8px 0}.dlx-dangerbox{border:1px solid color-mix(in srgb,var(--dsw-alias-state-error-primary) 40%,var(--dsw-alias-border-l1));border-radius:10px;padding:10px;background:color-mix(in srgb,var(--dsw-alias-state-error-primary) 7%,var(--dsw-alias-bg-layer-1))}.dlx-switch{width:34px;height:20px;border-radius:999px;border:1px solid var(--dsw-alias-border-l2);background:var(--dsw-alias-bg-layer-2);position:relative;padding:0;cursor:pointer;flex:none}.dlx-switch:after{content:'';position:absolute;top:2px;left:2px;width:14px;height:14px;border-radius:50%;background:var(--dsw-alias-label-caption);transition:left .12s}.dlx-switch[aria-checked=true]{background:var(--dlx-accent-fill);border-color:var(--dlx-accent)}.dlx-switch[aria-checked=true]:after{left:16px;background:#f0fdff}.dlx-modal.has-actions{flex-direction:column;gap:12px}.dlx-modal.has-actions .dlx-panel{max-width:100%;max-height:calc(100vh - 116px);max-height:calc(100dvh - 116px)}.dlx-modal-actions{width:560px;max-width:100%;display:flex;align-items:center;justify-content:flex-end;gap:10px;flex:none;padding:0 2px}.dlx-modal-actions .dlx-btn{padding:9px 16px;font-size:14px}.dlx-role-switch{display:inline-flex;align-items:center;gap:5px;color:inherit;background:transparent;border:0;padding:2px 4px;border-radius:6px;cursor:pointer;font:inherit;font-size:11px}.dlx-role-switch:hover{background:var(--dsw-alias-bg-layer-2)}.dlx-sidebtn{display:inline-flex;align-items:center;justify-content:center;gap:7px;border:0;background:transparent;color:inherit;border-radius:8px;padding:6px 8px;cursor:pointer;font:inherit;font-size:13px}.dlx-sidebtn:hover{background:var(--dsw-alias-bg-layer-2)}.dlx-session-del{display:inline-flex;align-items:center;justify-content:center;width:22px;height:22px;padding:0;border:0;border-radius:6px;background:transparent;color:var(--dsw-alias-label-caption);cursor:pointer;font:inherit;font-size:12px;line-height:1;flex:none}.dlx-session-del:hover:not(:disabled){background:color-mix(in srgb,var(--dsw-alias-state-error-primary) 16%,transparent);color:var(--dsw-alias-state-error-primary)}.dlx-session-del:focus-visible{outline:2px solid var(--dsw-alias-state-error-primary);outline-offset:1px}.dlx-session-del:disabled{opacity:.45;cursor:default}`
     async function api(path, options) {
       const opts = options || {}
       const init = { method: opts.method || 'GET', credentials: 'same-origin', cache: 'no-store' }
@@ -67,7 +73,7 @@ window.__ModuleLoader__.load({
       if (props.onClick) return h('button', { type: 'button', className: `dlx-chip action ${props.kind || ''}`, title: props.title, 'aria-label': props['aria-label'], onClick: props.onClick }, props.children)
       return h('span', { className: `dlx-chip ${props.kind || ''}`, title: props.title }, props.children)
     }
-    function Switch(props) { return h('button', { type: 'button', role: 'switch', 'aria-checked': Boolean(props.checked), 'aria-label': props.label, disabled: props.disabled, className: 'dlx-switch', onClick: (e) => { e.stopPropagation(); props.onChange?.(!props.checked) } }) }
+    function Switch(props) { return h('button', { type: 'button', role: 'switch', 'aria-checked': Boolean(props.checked), 'aria-label': props.label, disabled: props.disabled, className: `dlx-switch${props.small ? ' mini' : ''}`, onClick: (e) => { e.stopPropagation(); props.onChange?.(!props.checked) } }) }
     function Modal(props) {
       const shortcutDismiss = (e) => { if (e.target === e.currentTarget && props.dismissable !== false) props.onClose?.() }
       const header = props.wide ? null : h('div', { className: 'dlx-row', style: { marginBottom: 10 } }, h('strong', { style: { fontSize: 16, flex: 1 } }, props.title), props.onClose ? h(Btn, { small: true, ghost: true, onClick: props.onClose, 'aria-label': '关闭' }, '✕') : null)
@@ -190,6 +196,86 @@ window.__ModuleLoader__.load({
         opIds?.length ? h(BatchConfirmDialog, { key: 'sidebar-batch', sessionId, operationIds: opIds, onClose: () => { for (const id of opIds) dismissed.current.add(id); setOpIds(null); load() }, onApplied: () => load() }) : null)
     }
 
+    // 每个对话行右侧的快捷删除：先走逐语原有的留存核验；需要确认时再弹窗说明风险。
+    function SidebarQuickDelete({ sessionId }) {
+      const [busy, setBusy] = useState(false); const [risk, setRisk] = useState(null); const [error, setError] = useState('')
+      const request = async (e) => {
+        e.preventDefault(); e.stopPropagation()
+        if (busy || !sessionId) return
+        setBusy(true); setError('')
+        try {
+          const d = await api('/sessions/delete', { method: 'POST', body: { session_id: sessionId, backup: true } })
+          if (d.requires_acknowledgement) setRisk(d.risk)
+        } catch (err) { setError(err.message) } finally { setBusy(false) }
+      }
+      const confirm = async () => {
+        if (busy) return
+        setBusy(true); setError('')
+        try {
+          await api('/sessions/delete', { method: 'POST', body: { session_id: sessionId, acknowledged: true, backup: true } })
+          setRisk(null)
+        } catch (err) { setError(err.message) } finally { setBusy(false) }
+      }
+      return h(React.Fragment, null,
+        h('button', { type: 'button', className: 'dlx-session-del', disabled: busy, title: '删除此对话（原生记录）', 'aria-label': '删除此对话', onClick: request, onPointerDown: (e) => e.stopPropagation() }, busy ? '…' : '🗑'),
+        risk ? h(Modal, { title: risk.level === 'never' ? '该对话从未录入数据库' : risk.level === 'new_content' ? '该对话录入后又有新内容' : '保存状态无法完全确认', onClose: busy ? undefined : () => { setRisk(null); setError('') }, dismissable: !busy },
+          h('div', { className: 'dlx-list' },
+            h('div', { className: 'dlx-dangerbox' }, h('div', { className: 'dlx-sub' }, risk.reason || '逐语无法确认此对话已完整录入。'), h('div', { className: 'dlx-cap', style: { marginTop: 6 } }, `标签 ${risk.label || 'B'} · 对话活动位置 ${risk.last_seq ?? '未知'} · 已成功保存到 ${risk.last_saved_seq ?? '—'}`)),
+            h('div', { className: 'dlx-sub' }, '删除会移除 DSH 原生会话记录；以前成功保存到逐语的条目不会删除，尚未保存的部分会随原生日志消失。'),
+            error ? h(Message, { text: error, error: true }) : null,
+            h('div', { className: 'dlx-row', style: { justifyContent: 'flex-end' } },
+              h(Btn, { disabled: busy, onClick: () => { setRisk(null); setError('') } }, '取消删除'),
+              h(Btn, { kind: 'danger', disabled: busy, onClick: confirm }, busy ? '正在删除…' : risk.level === 'new_content' ? '仍只保留旧记录并删除' : '不保存仍然删除')))) : null,
+        error && !risk ? h(Modal, { title: '删除失败', onClose: () => setError('') }, h(Message, { text: error, error: true })) : null)
+    }
+
+    // 新对话界面的小型数据库开关（conversation.hero.options，只在新会话行显示）：
+    // 只有「逐语」小标签和一个小拨钮，不占整行；点击只影响当前对话。
+    function LedgerHeroSwitch(props) {
+      const sid = typeof props?.sessionId === 'string' ? props.sessionId : ''
+      const [info, setInfo] = useState(null); const [busy, setBusy] = useState(false); const [error, setError] = useState('')
+      const alive = useRef(true); const currentSession = useRef(sid)
+      const load = useCallback(async (quiet) => {
+        if (!sid) return
+        try {
+          const d = await api('/session-switch?session_id=' + encodeURIComponent(sid))
+          if (alive.current && currentSession.current === sid) { setInfo(d); if (!quiet) setError('') }
+        } catch (e) { if (alive.current && currentSession.current === sid && !quiet) setError(e.message) }
+      }, [sid])
+      useEffect(() => {
+        alive.current = true; currentSession.current = sid
+        setInfo(null); setError(''); setBusy(false)
+        if (!sid) return undefined
+        load()
+        const timer = setInterval(() => { if (typeof document === 'undefined' || document.visibilityState !== 'hidden') load(true) }, 4000)
+        return () => { clearInterval(timer) }
+      }, [sid, load])
+      useEffect(() => () => { alive.current = false }, [])
+      if (!sid) return null
+      const enabled = info?.enabled === true
+      const toggle = async (next) => {
+        if (busy) return
+        setBusy(true); setError('')
+        try {
+          const d = await api('/session-switch', { method: 'POST', body: { session_id: sid, enabled: next } })
+          if (alive.current && currentSession.current === sid) setInfo(d)
+        } catch (e) { if (alive.current && currentSession.current === sid) setError(e.message) }
+        finally { if (alive.current && currentSession.current === sid) setBusy(false) }
+      }
+      const tip = error
+        ? `逐语数据库开关读取失败：${error}`
+        : !info
+          ? '逐语数据库：正在读取当前对话开关…'
+          : enabled
+            ? (info.allowed_databases > 0 ? `逐语数据库：本对话已启用（AI 可读取 ${info.allowed_databases} 个数据库，只读）` : '逐语数据库：本对话已启用（还没有可读的数据库）')
+            : '逐语数据库：本对话未启用；打开后 AI 可使用逐语数据库（只读）。只影响当前对话，已保存内容不受影响。'
+      return h('span', { className: 'dlx-hero-switch', 'data-dialogue-ledger-session-switch': enabled ? 'on' : 'off', title: tip },
+        h('style', null, CSS),
+        h('span', { className: 'dlx-hero-switch-label', 'aria-hidden': true }, '逐语'),
+        h(Switch, { checked: enabled, small: true, disabled: busy || !info, label: '逐语数据库：在此对话启用', onChange: toggle }),
+        error ? h('span', { className: 'dlx-hero-switch-err', role: 'alert', title: error }, '!') : null)
+    }
+
     function LedgerConversationView({ sessionId }) {
       const [cat, setCat] = useState(null); const [sess, setSess] = useState(null); const [ops, setOps] = useState([]); const [requests, setRequests] = useState([]); const [selected, setSelected] = useState(new Set()); const [targetId, setTargetId] = useState(''); const [perm, setPerm] = useState(false); const [confirmIds, setConfirmIds] = useState(null); const [busy, setBusy] = useState(false); const [msg, setMsg] = useState({ text: '', error: false }); const [note, setNote] = useState('')
       const reload = useCallback(async (quiet) => { if (!sessionId) return; try { const [c, s, o, r] = await Promise.all([api('/catalog?session_id=' + encodeURIComponent(sessionId)), api('/session?session_id=' + encodeURIComponent(sessionId)), api('/operations?session_id=' + encodeURIComponent(sessionId)), api('/requests?session_id=' + encodeURIComponent(sessionId))]); setCat(c); setSess(s); setNote(c.session?.note || ''); setOps(o.operations || []); setRequests(r.requests || []); setTargetId((old) => old || c.session?.policy?.archive_target || c.session?.policy?.allowed_databases?.[0]?.database_id || c.unfiled?.[0]?.id || c.databases?.[0]?.id || ''); if (!quiet) setMsg({ text: s.error ? `读取当前会话日志失败：${s.error}` : '', error: Boolean(s.error) }) } catch (e) { if (!quiet) setMsg({ text: e.message, error: true }) } }, [sessionId])
@@ -277,7 +363,7 @@ window.__ModuleLoader__.load({
     }
 
     function DatabasePanel({ onChanged }) {
-      const [cat, setCat] = useState(null); const [expanded, setExpanded] = useState(new Set()); const [sel, setSel] = useState(null); const [drop, setDrop] = useState(null); const [q, setQ] = useState(''); const [channel, setChannel] = useState('all'); const [hits, setHits] = useState([]); const [searching, setSearching] = useState(false); const [record, setRecord] = useState(null); const [layers, setLayers] = useState(['summary', 'core', 'body']); const [dialog, setDialog] = useState(null); const [error, setError] = useState(''); const [msg, setMsg] = useState('')
+      const [cat, setCat] = useState(null); const [expanded, setExpanded] = useState(new Set()); const [sel, setSel] = useState(null); const [drop, setDrop] = useState(null); const [q, setQ] = useState(''); const [channel, setChannel] = useState('all'); const [hits, setHits] = useState([]); const [searching, setSearching] = useState(false); const [record, setRecord] = useState(null); const [layers, setLayers] = useState(['summary', 'core', 'body']); const [dialog, setDialog] = useState(null); const [error, setError] = useState(''); const [msg, setMsg] = useState(''); const [defaultBusy, setDefaultBusy] = useState(false)
       const load = useCallback(async () => { try { const d = await api('/catalog'); setCat(d); setError('') } catch (e) { setError(e.message) } }, [])
       useEffect(() => { load() }, [load])
       const allDbs = cat?.databases || []
@@ -286,6 +372,11 @@ window.__ModuleLoader__.load({
       const openRecord = async (hit, nextLayers) => { try { const ls = nextLayers || layers; const d = await api(`/round?database_id=${encodeURIComponent(hit.database_id)}&round_id=${encodeURIComponent(hit.round_id || hit.id)}&layers=${encodeURIComponent(ls.join(','))}`); setRecord({ ...d, layers: ls, _database_id: hit.database_id }); if (!nextLayers) setLayers(ls) } catch (e) { setError(e.message) } }
       const changeLayers = (layer, on) => { const next = on ? [...new Set([...layers, layer])] : layers.filter((x) => x !== layer); setLayers(next); if (record) openRecord({ database_id: record._database_id, round_id: record.id }, next) }
       const action = async (fn, okText) => { setError(''); try { const d = await fn(); if (okText) setMsg(okText); await load(); onChanged?.(); return d } catch (e) { setError(e.message) } }
+      const toggleDefaultAccess = async (on) => {
+        if (defaultBusy) return
+        setDefaultBusy(true); setError(''); setMsg('')
+        try { const d = await api('/new-session-access', { method: 'POST', body: { enabled: on } }); setMsg(d.message); await load(); onChanged?.() } catch (e) { setError(e.message) } finally { setDefaultBusy(false) }
+      }
       const dropOn = async (kind, target) => { const raw = drop; setDrop(null); if (!raw) return; try { await api('/move', { method: 'POST', body: { kind: raw.kind, id: raw.id, target_folder_id: target } }); setMsg('已在虚拟目录中移动；磁盘上的数据库文件没有移动。'); await load(); onChanged?.() } catch (e) { setError(e.message) } }
       const renderFolder = (f, depth) => h(React.Fragment, { key: f.id },
         h('div', { className: `dlx-node ${sel?.kind === 'folder' && sel.id === f.id ? 'on' : ''}`, style: { paddingLeft: 6 + depth * 16, ...(drop === 'FOLDER' ? {} : {}) }, draggable: true, onClick: () => setSel({ kind: 'folder', id: f.id, data: f }), onDragStart: (e) => { e.stopPropagation(); e.dataTransfer.setData('text/plain', JSON.stringify({ kind: 'folder', id: f.id })); e.dataTransfer.effectAllowed = 'move' }, onDragOver: (e) => { e.preventDefault(); e.stopPropagation(); e.dataTransfer.dropEffect = 'move' }, onDrop: (e) => { e.preventDefault(); e.stopPropagation(); try { const d = JSON.parse(e.dataTransfer.getData('text/plain')); if (d.kind === 'folder' && d.id === f.id) return; setDrop(d); api('/move', { method: 'POST', body: { kind: d.kind, id: d.id, target_folder_id: f.id } }).then(async () => { setMsg(`已移入目录「${f.name}」。`); await load(); onChanged?.() }).catch((er) => setError(er.message)) } catch {} } },
@@ -295,6 +386,9 @@ window.__ModuleLoader__.load({
       const selectedFolder = sel?.kind === 'folder' ? (function find(list) { for (const f of list) { if (f.id === sel.id) return f; const r = find(f.children || []); if (r) return r } return null })(cat?.folders || []) : null
       return h(React.Fragment, null,
         error ? h(Message, { text: error, error: true }) : null, msg ? h(Message, { text: msg }) : null,
+        h('div', { className: 'dlx-row', style: { padding: '10px 16px', borderBottom: `1px solid ${C.border}` } },
+          h(Switch, { checked: Boolean(cat?.new_session_access?.enabled), disabled: defaultBusy, label: '新对话默认开启数据库访问', onChange: toggleDefaultAccess }),
+          h('div', { className: 'dlx-grow' }, h('strong', null, '新对话默认开启数据库访问'), h('div', { className: 'dlx-sub' }, '打开后，之后新建的对话会直接开启 AI 访问（默认只读）并允许读取全部数据库；已有对话的权限不变，每个对话仍可单独关闭或调整范围。'))),
         h('div', { className: 'dlx-row', style: { padding: '10px 16px', borderBottom: `1px solid ${C.border}` } },
           h('div', { className: 'dlx-grow', style: { display: 'flex', gap: 6 } }, h('input', { className: 'dlx-input dlx-grow', placeholder: '主动搜索：标题、关键词、原话、结论、工具名、地址、错误信息…', value: q, onChange: (e) => setQ(e.target.value), onKeyDown: (e) => { if (e.key === 'Enter') runSearch() } }), h('select', { className: 'dlx-select', style: { width: 130 }, value: channel, onChange: (e) => { setChannel(e.target.value); runSearch({ channel: e.target.value }) } }, h('option', { value: 'all' }, '全部内容'), h('option', { value: 'messages' }, '对话原文/工具'), h('option', { value: 'knowledge' }, '原子知识')), h(Btn, { kind: 'primary', disabled: searching, onClick: () => runSearch() }, searching ? '搜索中…' : '搜索')),
           h(Btn, { small: true, onClick: () => action(() => api('/refresh', { method: 'POST', body: { database_id: selectedDb?.id } }), '已重新打开并刷新数据库。') }, '刷新读取'), h(Btn, { small: true, onClick: () => setDialog({ type: 'folder', parentId: selectedFolder?.id || '' }) }, '＋目录'), h(Btn, { small: true, onClick: () => setDialog({ type: 'database', folderId: selectedFolder?.id || sel?.folder_id || '' }) }, '＋数据库')),
@@ -797,9 +891,10 @@ window.__ModuleLoader__.load({
       apply(ctx) {
         ctx.effect(() => ctx.slots.inject('conversation.view', () => ctx.slots.register({ name: 'conversation.view', id: 'dialogue-ledger', order: 64, label: () => '逐语台账' }, LedgerConversationView)), 'dialogue-ledger.conversation-view')
         ctx.effect(() => ctx.slots.inject('sidebar.footer.action', () => ctx.slots.register({ name: 'sidebar.footer.action', id: 'dialogue-ledger.manage', order: 210 }, LedgerSidebarAction)), 'dialogue-ledger.sidebar-action')
-        ctx.effect(() => ctx.slots.inject('sidebar.workspaces.session.row.action', () => ctx.slots.register({ name: 'sidebar.workspaces.session.row.action', id: 'dialogue-ledger.switch', order: 290 }, SidebarLedgerSwitch)), 'dialogue-ledger.row-switch')
+        ctx.effect(() => ctx.slots.inject('sidebar.workspaces.session.row.action', () => ctx.slots.register({ name: 'sidebar.workspaces.session.row.action', id: 'dialogue-ledger.quick-delete', order: 290 }, SidebarQuickDelete)), 'dialogue-ledger.row-quick-delete')
+        ctx.effect(() => ctx.slots.inject('conversation.hero.options', () => ctx.slots.register({ name: 'conversation.hero.options', id: 'dialogue-ledger-session-switch', order: 20 }, LedgerHeroSwitch)), 'dialogue-ledger.hero-switch')
       },
-      _internals: { API, C, ConfirmDialog, BatchConfirmDialog, PermissionDialog, LedgerConversationView, LedgerOverlay, DatabasePanel, SessionMaintenancePanel, BackupPanel, CurationPanel },
+      _internals: { API, C, ConfirmDialog, BatchConfirmDialog, PermissionDialog, LedgerConversationView, LedgerHeroSwitch, LedgerOverlay, DatabasePanel, SessionMaintenancePanel, BackupPanel, CurationPanel },
     }
   },
 })

@@ -518,3 +518,142 @@ test('HTTP batch confirmation checks session ownership and applies all selected 
     assert.equal(t.hub.catalog.listBackups().length, 1)
   } finally { t.close() }
 })
+
+test('new-session default: switch applies to conversations created after it was turned on, keeps existing policies, and never re-enables revoked ones', async () => {
+  const t = setup('new-session-default')
+  try {
+    const db = t.hub.createDatabase({ name: '默认授权库', description: '默认范围应包含它' })
+    const allIds = t.hub.catalog.listDatabases().map((x) => x.id).sort()
+    assert.deepEqual(t.hub.catalog.getNewSessionAccess(), { enabled: false, since: null })
+    assert.equal(t.hub.applyNewSessionDefault('off-session', Date.now()), false)
+
+    // The default only applies to conversations created after the switch is on.
+    const before = Date.now()
+    const setting = t.hub.catalog.setNewSessionAccess(true)
+    assert.equal(setting.enabled, true)
+    assert.ok(Number.isFinite(setting.since))
+    assert.equal(t.hub.applyNewSessionDefault('old-session', setting.since - 1), false)
+    assert.equal(t.hub.catalog.getPolicy('old-session').ai_enabled, false)
+
+    assert.equal(t.hub.applyNewSessionDefault('fresh-session', setting.since + 1), true)
+    const fresh = t.hub.catalog.getPolicy('fresh-session')
+    assert.equal(fresh.ai_enabled, true)
+    assert.equal(fresh.mode, 'manual')
+    assert.equal(fresh.trust_mode, false)
+    assert.deepEqual(fresh.allowed_databases.map((x) => x.database_id).sort(), allIds)
+    assert.equal(t.hub.guide('fresh-session').ai_enabled, true)
+
+    // A conversation the user explicitly configured keeps its own policy.
+    t.hub.catalog.setPolicy('narrow-session', { ai_enabled: false })
+    assert.equal(t.hub.applyNewSessionDefault('narrow-session', setting.since + 5), false)
+    assert.equal(t.hub.catalog.getPolicy('narrow-session').ai_enabled, false)
+
+    // Fallback path reads the header once and uses createdAt for the decision.
+    let reads = 0
+    const read = async () => { reads += 1; return { header: { createdAt: setting.since + 10 }, events: [] } }
+    assert.equal(await t.hub.ensureNewSessionDefault('late-session', read), true)
+    assert.equal(t.hub.catalog.getPolicy('late-session').ai_enabled, true)
+    assert.equal(await t.hub.ensureNewSessionDefault('late-session', read), false)
+    assert.equal(reads, 1)
+    assert.equal(t.hub.catalog.getPolicy('late-session').allowed_databases.length, allIds.length)
+    assert.equal(before <= setting.since, true)
+
+    // The switch survives a restart.
+    const home = t.dir
+    t.hub.close()
+    const reopened = new LedgerHub({ home })
+    try {
+      const persisted = reopened.catalog.getNewSessionAccess()
+      assert.deepEqual(persisted, setting)
+      assert.equal(reopened.applyNewSessionDefault('after-restart', persisted.since + 1), true)
+      assert.equal(reopened.catalog.getPolicy('after-restart').ai_enabled, true)
+    } finally { try { reopened.close() } catch {} }
+  } finally { t.close() }
+})
+
+test('HTTP new-session-access switch validates input and reports its state', async () => {
+  const t = setup('http-new-session')
+  try {
+    const routes = new Map(); const disposers = []
+    const ctx = {
+      get(name) {
+        if (name === 'connection') return { fetch: { register(r) { for (const m of r.methods) routes.set(m + ' ' + r.path, r.fetch); return () => {} } } }
+        return undefined
+      },
+      effect(fn) { const d = fn(); if (typeof d === 'function') disposers.push(d); return d },
+    }
+    registerHttpApi(ctx, t.hub, null, '2.6.0')
+    const call = async (method, suffix, body) => { const fn = routes.get(method + ' ' + API_BASE + suffix); assert.ok(fn, `route ${method} ${suffix}`); return fn(new Request('http://localhost' + API_BASE + suffix, { method, headers: body ? { 'content-type': 'application/json' } : undefined, body: body ? JSON.stringify(body) : undefined })) }
+    const bad = await call('POST', '/new-session-access', { enabled: 'yes' })
+    assert.equal(bad.status, 400); assert.equal((await bad.json()).error.code, 'BAD_ENABLED')
+    const on = await (await call('POST', '/new-session-access', { enabled: true })).json()
+    assert.equal(on.ok, true); assert.equal(on.new_session_access.enabled, true); assert.match(on.message, /之后新建的对话/)
+    const catalog = await (await call('GET', '/catalog')).json()
+    assert.equal(catalog.new_session_access.enabled, true)
+    const off = await (await call('POST', '/new-session-access', { enabled: false })).json()
+    assert.equal(off.new_session_access.enabled, false)
+  } finally { t.close() }
+})
+
+test('session switch: direct on grants all databases when no scope was chosen, keeps a narrowed scope, and off drops trust', () => {
+  const t = setup('session-switch')
+  try {
+    const db1 = t.hub.createDatabase({ name: '库一' })
+    const db2 = t.hub.createDatabase({ name: '库二' })
+    const allIds = t.hub.catalog.listDatabases().map((x) => x.id).sort()
+    assert.equal(t.hub.sessionSwitchState('sw').enabled, false)
+    assert.equal(t.hub.sessionSwitchState('sw').total_databases, allIds.length)
+
+    const on = t.hub.setSessionSwitch('sw', true)
+    assert.equal(on.enabled, true)
+    assert.equal(on.allowed_databases, allIds.length)
+    const policy = t.hub.catalog.getPolicy('sw')
+    assert.equal(policy.ai_enabled, true)
+    assert.equal(policy.trust_mode, false)
+    assert.deepEqual(policy.allowed_databases.map((x) => x.database_id).sort(), allIds)
+    assert.equal(t.hub.guide('sw').ai_enabled, true)
+
+    // 用户收窄范围并开启信任后：初次关闭同时清掉信任，重新打开保留已选范围，不再扩大到全部库
+    t.hub.catalog.setPolicy('sw', { allowed_db_ids: [db1.id], trust_mode: true })
+    const off = t.hub.setSessionSwitch('sw', false)
+    assert.equal(off.enabled, false)
+    assert.equal(t.hub.catalog.getPolicy('sw').trust_mode, false)
+    assert.equal(t.hub.guide('sw').ai_enabled, false)
+
+    const again = t.hub.setSessionSwitch('sw', true)
+    assert.equal(again.enabled, true)
+    assert.equal(again.allowed_databases, 1)
+    assert.deepEqual(t.hub.catalog.getPolicy('sw').allowed_databases.map((x) => x.database_id), [db1.id])
+    assert.equal(t.hub.guide('sw').ai_enabled, true)
+    assert.equal(db2.id.length > 0, true)
+  } finally { t.close() }
+})
+
+test('HTTP session-switch reads and toggles the conversation switch', async () => {
+  const t = setup('http-session-switch')
+  try {
+    t.hub.createDatabase({ name: '登记库' })
+    const routes = new Map(); const disposers = []
+    const ctx = {
+      get(name) {
+        if (name === 'connection') return { fetch: { register(r) { for (const m of r.methods) routes.set(m + ' ' + r.path, r.fetch); return () => {} } } }
+        return undefined
+      },
+      effect(fn) { const d = fn(); if (typeof d === 'function') disposers.push(d); return d },
+    }
+    registerHttpApi(ctx, t.hub, null, '2.6.0')
+    const call = async (method, suffix, body) => { const fn = routes.get(method + ' ' + API_BASE + suffix.split('?')[0]); assert.ok(fn, `route ${method} ${suffix}`); return fn(new Request('http://localhost' + API_BASE + suffix, { method, headers: body ? { 'content-type': 'application/json' } : undefined, body: body ? JSON.stringify(body) : undefined })) }
+    const initial = await (await call('GET', '/session-switch?session_id=http-sw')).json()
+    assert.equal(initial.ok, true); assert.equal(initial.enabled, false); assert.equal(initial.total_databases, 2)
+    const missing = await call('GET', '/session-switch')
+    assert.equal(missing.status, 400)
+    const bad = await call('POST', '/session-switch', { session_id: 'http-sw', enabled: 'yes' })
+    assert.equal(bad.status, 400); assert.equal((await bad.json()).error.code, 'BAD_ENABLED')
+    assert.equal((await call('POST', '/session-switch', { enabled: true })).status, 400)
+    const on = await (await call('POST', '/session-switch', { session_id: 'http-sw', enabled: true })).json()
+    assert.equal(on.ok, true); assert.equal(on.enabled, true); assert.equal(on.allowed_databases, 2)
+    assert.equal((await (await call('GET', '/session-switch?session_id=http-sw')).json()).enabled, true)
+    const off = await (await call('POST', '/session-switch', { session_id: 'http-sw', enabled: false })).json()
+    assert.equal(off.enabled, false)
+  } finally { t.close() }
+})

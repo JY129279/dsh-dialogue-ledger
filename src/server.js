@@ -53,7 +53,33 @@ export function registerHttpApi(ctx, hub, manager, version = '2.6.0', organizer 
       route('/health', ['GET'], async () => json({ ok: true, name: 'dialogue-ledger', version, activeBackend: true }))
       route('/catalog', ['GET'], async (req) => {
         const sid = query(req).get('session_id') || null
+        if (sid) { try { await hub.ensureNewSessionDefault(sid, (id) => readHostSessionForUi(ctx, id)) } catch {} }
         return json(hub.catalogSnapshot(sid))
+      })
+      route('/new-session-access', ['POST'], async (req) => {
+        const b = await body(req)
+        if (typeof b.enabled !== 'boolean') throw new LedgerError('BAD_ENABLED', 'enabled 必须是 true 或 false')
+        const setting = hub.catalog.setNewSessionAccess(b.enabled)
+        return json({
+          ok: true, new_session_access: setting,
+          message: setting.enabled
+            ? '已开启：之后新建的对话会自动开启数据库访问（默认只读）并允许读取全部数据库；已有对话的权限不变，每个对话仍可单独关闭或调整范围。'
+            : '已关闭：之后新建的对话默认不开启数据库访问。已有对话的权限不变。',
+        })
+      })
+      route('/session-switch', ['GET', 'POST'], async (req) => {
+        if (req.method === 'GET') {
+          const sid = need(query(req).get('session_id'), 'session_id')
+          try { await hub.ensureNewSessionDefault(sid, (id) => readHostSessionForUi(ctx, id)) } catch {}
+          return json(hub.sessionSwitchState(sid))
+        }
+        const b = await body(req)
+        if (typeof b.enabled !== 'boolean') throw new LedgerError('BAD_ENABLED', 'enabled 必须是 true 或 false')
+        const sid = need(b.session_id, 'session_id')
+        try { await hub.ensureNewSessionDefault(sid, (id) => readHostSessionForUi(ctx, id)) } catch {}
+        const state = hub.setSessionSwitch(sid, b.enabled)
+        organizer?.kick()
+        return json(state)
       })
       route('/refresh', ['POST'], async (req) => { const b = await body(req); return json({ ok: true, ...hub.refresh(b.database_id || b.database_code || null) }) })
       route('/folders', ['POST'], async (req) => {
@@ -81,12 +107,15 @@ export function registerHttpApi(ctx, hub, manager, version = '2.6.0', organizer 
       })
       route('/session', ['GET'], async (req) => {
         const sid = need(query(req).get('session_id'), 'session_id')
+        try { await hub.ensureNewSessionDefault(sid, (id) => readHostSessionForUi(ctx, id)) } catch {}
         let rounds = []; let error = null
         try { const snap = await readHostSessionForUi(ctx, sid); rounds = summarizeEvents(snap.events) } catch (e) { error = e.message }
         return json({ ok: true, session_id: sid, policy: hub.catalog.getPolicy(sid), archive: hub.catalog.archiveState(sid), note: hub.catalog.noteText(sid), rounds, jobs: hub.catalog.listJobs({ sessionId: sid, limit: 100 }), organizer: organizer ? { active: !organizer.stopped, model_running: Boolean(organizer.abort), active_requests: organizer.active_requests ?? 0, concurrency: organizer.concurrency ?? 1, executor: organizer.executorStatus(sid), privacy: organizer.privacyStatus(sid) } : null, error })
       })
       route('/policy', ['POST'], async (req) => {
-        const b = await body(req); const sid = need(b.session_id, 'session_id'); const old = hub.catalog.getPolicy(sid)
+        const b = await body(req); const sid = need(b.session_id, 'session_id')
+        try { await hub.ensureNewSessionDefault(sid, (id) => readHostSessionForUi(ctx, id)) } catch {}
+        const old = hub.catalog.getPolicy(sid)
         const patch = {}
         for (const k of ['mode', 'ai_enabled', 'trust_mode', 'archive_target', 'allowed_db_ids']) if (Object.hasOwn(b, k)) patch[k] = b[k]
         if (b.mode !== undefined && b.mode !== old.mode) {

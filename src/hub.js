@@ -59,6 +59,7 @@ export class LedgerHub {
     mkdirSync(this.home, { recursive: true })
     this.catalog = new LedgerCatalog(join(this.home, 'catalog.sqlite3'))
     this.stores = new Map()
+    this.defaultChecked = new Set()
     this.defaultId = 'db_default'
     const defaultPath = resolve(config.dbPath || join(this.home, 'ledger.sqlite3'))
     const existingDefault = this.catalog.getDatabase(this.defaultId)
@@ -238,7 +239,7 @@ export class LedgerHub {
       return view
     }
     const walk = (folder) => ({ ...folder, databases: folder.databases.map(decorate), children: folder.children.map(walk) })
-    const result = { ok: true, home: this.home, backup_retention_ms: this.backupRetentionMs, backup_policy: this.catalog.getBackupPolicy(), folders: tree.folders.map(walk), unfiled: tree.unfiled.map(decorate), databases: this.catalog.listDatabases().map(decorate), backups: this.catalog.listBackups({ limit: 40 }).map((b) => ({ ...b, usage: this.catalog.backupUsage(b.id), expires_at: b.created_at + this.backupRetentionMs })) }
+    const result = { ok: true, home: this.home, backup_retention_ms: this.backupRetentionMs, backup_policy: this.catalog.getBackupPolicy(), new_session_access: this.catalog.getNewSessionAccess(), folders: tree.folders.map(walk), unfiled: tree.unfiled.map(decorate), databases: this.catalog.listDatabases().map(decorate), backups: this.catalog.listBackups({ limit: 40 }).map((b) => ({ ...b, usage: this.catalog.backupUsage(b.id), expires_at: b.created_at + this.backupRetentionMs })) }
     if (sessionId) {
       result.session = { policy: this.catalog.getPolicy(sessionId), archive: this.catalog.archiveState(sessionId), note: this.catalog.noteText(sessionId) }
     }
@@ -273,6 +274,71 @@ export class LedgerHub {
       ],
       roots, unfiled_databases: unfiled, allowed_database_codes: allowed.map((d) => d.code),
     }
+  }
+
+  /**
+   * Apply the "new conversations start enabled" default to one conversation.
+   * Only conversations created at/after the switch was turned on qualify, and
+   * an existing policy row always wins (the user may have narrowed it before).
+   */
+  applyNewSessionDefault(sessionId, createdAt) {
+    const setting = this.catalog.getNewSessionAccess()
+    if (!setting.enabled || !Number.isFinite(setting.since)) return false
+    const created = Number(createdAt)
+    if (!Number.isFinite(created) || created < setting.since) return false
+    if (this.catalog.hasSessionPolicy(sessionId)) return false
+    const ids = this.catalog.listDatabases().map((db) => db.id)
+    this.catalog.setPolicy(sessionId, { ai_enabled: true, allowed_db_ids: ids })
+    return true
+  }
+
+  /**
+   * Fallback for hosts where the creation event was missed: read the session
+   * header once and apply the default from its creation time.
+   */
+  async ensureNewSessionDefault(sessionId, readSession) {
+    const setting = this.catalog.getNewSessionAccess()
+    if (!setting.enabled || this.catalog.hasSessionPolicy(sessionId)) return false
+    if (this.defaultChecked.has(sessionId)) return false
+    this.defaultChecked.add(sessionId)
+    let createdAt = NaN
+    try { const snap = await readSession(sessionId); createdAt = snap?.header?.createdAt ?? NaN } catch {}
+    return this.applyNewSessionDefault(sessionId, createdAt)
+  }
+
+  /** Compact state for the conversation-level direct switch above the composer. */
+  sessionSwitchState(sessionId) {
+    const policy = this.catalog.getPolicy(sessionId)
+    return {
+      ok: true, session_id: sessionId,
+      enabled: policy.ai_enabled === true,
+      allowed_databases: policy.allowed_databases.length,
+      total_databases: this.catalog.listDatabases().length,
+      trust_mode: policy.trust_mode === true,
+    }
+  }
+
+  /**
+   * Direct per-conversation on/off for the ledger's AI database access.
+   * Turning on without a chosen scope grants every currently registered
+   * database (read-only by default); a narrowed scope the user saved earlier
+   * is kept. Turning off also drops trust mode so a later switch-on starts
+   * read-only again. Conversation archive mode is not touched.
+   */
+  setSessionSwitch(sessionId, enabled) {
+    const on = enabled === true
+    const before = this.catalog.getPolicy(sessionId)
+    const patch = on
+      ? { ai_enabled: true, ...(before.allowed_databases.length === 0 ? { allowed_db_ids: this.catalog.listDatabases().map((db) => db.id) } : {}) }
+      : { ai_enabled: false, trust_mode: false }
+    this.catalog.setPolicy(sessionId, patch)
+    const state = this.sessionSwitchState(sessionId)
+    const message = on
+      ? state.total_databases === 0
+        ? '已启用：但还没有登记任何数据库，AI 暂时读不到内容。'
+        : `已启用：AI 可读取 ${state.allowed_databases} 个数据库（默认只读），可在「逐语台账」页调整范围。`
+      : '已关闭：本对话的逐语数据库访问已停用，已有数据不变。'
+    return { ...state, message }
   }
 
   browse(sessionId, { code = null, limit = 30, offset = 0 } = {}) {
