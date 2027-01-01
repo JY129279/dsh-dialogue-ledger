@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test from 'node:test'
 import { LedgerHub } from '../src/hub.js'
+import { LedgerStore } from '../src/store.js'
 
 function setup(label) {
   const dir = mkdtempSync(join(tmpdir(), `ledger-${label}-`))
@@ -56,4 +57,49 @@ test('repair restores authoritative turn numbers from raw JSON and rebuilds affe
     // Idempotent: a second check does not churn projections.
     assert.equal(t.store.repairTurnAssignments().repaired_events, 0)
   } finally { t.close() }
+})
+
+test('startup repair runs once per successful revision while explicit repairs remain unconditional', () => {
+  const t = setup('turn-repair-cache')
+  let store = t.store
+  let hubClosed = false
+  try {
+    const s = 's1'
+    const add = (e) => store.ingestEvent(s, {}, e)
+    add({ type: 'turn/start', seq: 1, data: { turn: 1 } })
+    add({ type: 'user/message', seq: 2, data: { source: { kind: 'user' }, content: [{ type: 'text', text: '问题' }] } })
+    add({ type: 'assistant/message', seq: 3, data: { turn: 1, message: { role: 'assistant', content: [{ type: 'text', text: '答复' }] } } })
+    add({ type: 'job/settled', seq: 4, data: { jobId: 'one' } })
+    // Simulate an archive created by an older build: the new completion marker
+    // is absent, and one bookkeeping event has the wrong projected turn.
+    store.db.prepare('DELETE FROM meta WHERE key = ?').run('turn_assignment_repair')
+    store.db.prepare('UPDATE raw_events SET turn_no = 99 WHERE session_id = ? AND seq = 4').run(s)
+    store.db.prepare('UPDATE rounds SET end_seq = 4, raw_bytes = 999999 WHERE session_id = ? AND turn_no = 1').run(s)
+    const dbPath = store.dbPath
+    t.hub.close(); hubClosed = true
+
+    // First open of an old archive performs the repair, then records completion.
+    store = new LedgerStore(dbPath)
+    assert.equal(store.db.prepare('SELECT turn_no FROM raw_events WHERE session_id = ? AND seq = 4').get(s).turn_no, 1)
+    const marker = store.db.prepare('SELECT value FROM meta WHERE key = ?').get('turn_assignment_repair')
+    assert.ok(marker?.value, 'successful repair should persist its revision')
+    assert.notEqual(store.db.prepare('SELECT raw_bytes FROM rounds WHERE session_id = ? AND turn_no = 1').get(s).raw_bytes, 999999)
+    store.close()
+
+    // A later start with the same revision trusts the marker and skips the scan.
+    store = new LedgerStore(dbPath)
+    store.db.prepare('UPDATE raw_events SET turn_no = 99 WHERE session_id = ? AND seq = 4').run(s)
+    store.close()
+    store = new LedgerStore(dbPath)
+    assert.equal(store.db.prepare('SELECT turn_no FROM raw_events WHERE session_id = ? AND seq = 4').get(s).turn_no, 99)
+
+    // Manual repair is never gated by the startup cache.
+    const fixed = store.repairTurnAssignments()
+    assert.equal(fixed.repaired_events, 1)
+    assert.equal(store.db.prepare('SELECT turn_no FROM raw_events WHERE session_id = ? AND seq = 4').get(s).turn_no, 1)
+  } finally {
+    store.close()
+    if (!hubClosed) t.hub.close()
+    rmSync(t.dir, { recursive: true, force: true })
+  }
 })

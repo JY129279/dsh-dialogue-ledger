@@ -724,8 +724,17 @@ async function readSessionTitle(dir) {
       if (end < 0) break
       let text = ''
       try {
-        if (typeof zlib.zstdDecompressSync !== 'function') break
-        text = decoder.write(zlib.zstdDecompressSync(buf.subarray(offset, end), { maxOutputLength: 8 * 1024 * 1024 }))
+        if (typeof zlib.zstdDecompress !== 'function') break
+        // 逐语修改（避免冻结宿主）：标题扫描一次最多解压 32MB/可达上万帧。
+        // 同步 zstd 解压会把整份会话列表请求变成连续的 Host 主线程停顿；
+        // 用线程池里的异步解压，保持同样的字节范围与结果，但可让出事件循环。
+        const inflated = await new Promise((resolveInflate, rejectInflate) => {
+          zlib.zstdDecompress(buf.subarray(offset, end), { maxOutputLength: 8 * 1024 * 1024 }, (error, result) => {
+            if (error) rejectInflate(error)
+            else resolveInflate(result)
+          })
+        })
+        text = decoder.write(inflated)
       } catch {
         // 头部 512KB 可能正好把一个帧截断，解不开就停
         break

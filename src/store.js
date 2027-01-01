@@ -15,6 +15,12 @@ export const ROUND_LAYERS = ['summary', 'core', 'body', 'reasoning', 'tools_summ
 const nowMs = () => Date.now()
 const sha256 = (text) => createHash('sha256').update(text, 'utf8').digest('hex')
 const oneLine = (text) => String(text ?? '').replace(/\s+/g, ' ').trim()
+// The raw-JSON repair scans and parses the complete archive. Once this revision
+// has completed successfully on a database, repeating it on every plugin reload
+// only re-reads hundreds of megabytes before the host can serve its session
+// list. Keep the public method unconditional; only the startup call is cached.
+const TURN_REPAIR_META = 'turn_assignment_repair'
+const TURN_REPAIR_REVISION = 'raw-json-v1-20270102'
 
 /** Stable representation used both when an event is stored and when archived coverage is recomputed. */
 export function archiveEventText(event) {
@@ -175,7 +181,7 @@ export class LedgerStore {
     this.db.exec('PRAGMA busy_timeout = 5000')
     this.db.exec('PRAGMA synchronous = NORMAL')
     this.#migrate()
-    this.repairTurnAssignments()
+    this.repairTurnAssignments({ startupCheck: true })
   }
 
   #migrate() {
@@ -500,9 +506,15 @@ export class LedgerStore {
    * bookkeeping events without it inherit the latest preceding turn. This is
    * idempotent and is a no-op on a healthy archive.
    */
-  repairTurnAssignments() {
+  repairTurnAssignments({ startupCheck = false } = {}) {
+    const remember = () => this.db.prepare('INSERT INTO meta(key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value')
+      .run(TURN_REPAIR_META, TURN_REPAIR_REVISION)
+    if (startupCheck) {
+      const done = this.db.prepare('SELECT value FROM meta WHERE key = ?').get(TURN_REPAIR_META)
+      if (done?.value === TURN_REPAIR_REVISION) return { repaired_events: 0, rebuilt_rounds: 0 }
+    }
     const rows = this.db.prepare('SELECT session_id, seq, turn_no, raw_json, bytes FROM raw_events ORDER BY session_id ASC, seq ASC').all()
-    if (!rows.length) return { repaired_events: 0, rebuilt_rounds: 0 }
+    if (!rows.length) { remember(); return { repaired_events: 0, rebuilt_rounds: 0 } }
     const changed = []
     const affected = new Map()
     const spans = new Map()
@@ -538,7 +550,7 @@ export class LedgerStore {
         affected.get(round.session_id).add(round.turn_no)
       }
     }
-    if (!changed.length && !affected.size) return { repaired_events: 0, rebuilt_rounds: 0 }
+    if (!changed.length && !affected.size) { remember(); return { repaired_events: 0, rebuilt_rounds: 0 } }
     let rebuilt = 0
     this.db.exec('BEGIN IMMEDIATE')
     try {
@@ -558,6 +570,7 @@ export class LedgerStore {
       }
       this.db.exec('COMMIT')
     } catch (error) { try { this.db.exec('ROLLBACK') } catch {}; throw error }
+    remember()
     return { repaired_events: changed.length, rebuilt_rounds: rebuilt }
   }
 

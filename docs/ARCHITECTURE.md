@@ -56,7 +56,7 @@
 - v1 的 `messages/entries/entry_evidence` 与原 `LedgerStore` 方法保留，旧库打开自动加表/列并标 schema_version 2；不删除旧记录。
 - 新自动模式不再让所有历史对话静默进入默认库。旧 v1 已归档记录仍存在，A/B 只根据 v2 `archive_progress` 成功记录计算；若要重新计入需走手动/自动归档流程。
 - 上游 prune 的原安装与原始 tgz 保持不变；仅在桌面 profile 将独立实例设为 `disabled: true`，逐语已接管全部本地会话管理入口，需要时可恢复原条目回滚。
-- `raw_events.raw_json` 是轮次归属权威。`ingestEvent` 接受手动回填的显式 turn，实时缺省只允许游标单调不减；打开库时 `repairTurnAssignments()` 按原始事件修正误归属，并重置受影响轮次的起止事件与字节统计，同时保留已标注卡片文本。
+- `raw_events.raw_json` 是轮次归属权威。`ingestEvent` 接受手动回填的显式 turn，实时缺省只允许游标单调不减；打开旧库时 `repairTurnAssignments({ startupCheck: true })` 按原始事件修正误归属，并重置受影响轮次的起止事件与字节统计，同时保留已标注卡片文本。成功完成扫描或确认健康后把修复版本写入 `meta`；同一版本后续启动直接跳过全库扫描。显式调用 `repairTurnAssignments()` 始终执行全量校验，不受启动缓存限制；修复算法或数据不变量变化时须提升版本号使旧缓存失效。
 
 ## 内置存储维护边界
 

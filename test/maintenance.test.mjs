@@ -1,9 +1,12 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { mkdtemp, mkdir, writeFile, readFile, rm, stat, access, realpath } from 'node:fs/promises'
+import { syncBuiltinESMExports } from 'node:module'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import zlib from 'node:zlib'
 import { ConversationManager } from '../src/manager.js'
+import { readSessionTitle } from '../vendor/dsh-chat-prune-upstream/lib/index.js'
 
 /**
  * A small public-interface persistence double. It deliberately does NOT mock
@@ -154,6 +157,28 @@ test('guarded delete: an idle loaded conversation whose agent handle was never t
   assert.equal(deleted.deleted, true)
   assert.deepEqual(released, [a.id])
   await assert.rejects(() => access(a.log))
+})
+
+test('vendored title scan reads compressed logs without blocking on synchronous zstd', async (t) => {
+  const root = await mkdtemp(join(tmpdir(), 'dlx-title-zstd-'))
+  const dir = join(root, 'session-title-test')
+  await mkdir(dir, { recursive: true })
+  const frames = [
+    zlib.zstdCompressSync(Buffer.from(`${JSON.stringify({ type: 'user/message', seq: 1, data: { text: '第一帧' } })}\n`)),
+    zlib.zstdCompressSync(Buffer.from(`${JSON.stringify({ type: 'session/title', seq: 2, data: { title: '异步解压标题' } })}\n`)),
+  ]
+  await writeFile(join(dir, 'session.v4.jsonl.zstd'), Buffer.concat(frames))
+
+  const original = zlib.zstdDecompressSync
+  zlib.zstdDecompressSync = () => { throw new Error('title scan called synchronous zstd') }
+  syncBuiltinESMExports()
+  try {
+    assert.equal(await readSessionTitle(dir), '异步解压标题')
+  } finally {
+    zlib.zstdDecompressSync = original
+    syncBuiltinESMExports()
+    await rm(root, { recursive: true, force: true })
+  }
 })
 
 test('guarded delete: a running loaded conversation is still refused', async (t) => {
