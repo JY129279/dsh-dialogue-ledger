@@ -39,7 +39,7 @@ async function fixture(t, id = 'session-fixture-001') {
   const ctx = { profileContext: { home }, get(name) { return name === 'sessionPersistence' ? persistence : name === 'workspaceRegistry' ? registry : undefined }, logger: { warn() {} }, on() { return () => {} }, inject() {} }
   const manager = new ConversationManager({ ctx, hub: {} }); manager.startRuntime()
   t.after(async () => { manager.stop(); await rm(root, { recursive: true, force: true }) })
-  return { root, home, dir, id, log, content, events, registry, manager, readers }
+  return { root, home, dir, id, log, content, events, registry, manager, readers, ctx }
 }
 
 test('vendored maintenance: settings, manual/automatic compress, decompress, package export/import', async (t) => {
@@ -129,4 +129,40 @@ test('guarded delete returns a normal acknowledgement receipt and never silently
   assert.ok(deleted.backupDir)
   await assert.rejects(() => access(a.log))
   await stat(deleted.backupDir)
+})
+
+test('guarded delete: an idle loaded conversation whose agent handle was never tracked is still released', async (t) => {
+  const a = await fixture(t, 'session-idle-loaded-005')
+  a.manager.hub = { catalog: { archiveState: () => ({ label: 'B', ever_saved: false, failed: 0, pending: 0, last_saved_at: null, last_saved_seq: null }) } }
+  const live = new Map([[a.id, { id: a.id, status: 'idle' }]])
+  const sessions = { get: (id) => (id === a.id ? { id: a.id } : undefined) }
+  const released = []
+  // What dsh-agent-loop registers on the caller's Cordis fiber when it starts
+  // the agent. No AgentHandle was retained by the ledger for this agent (it
+  // predates tracking, e.g. plugin reload).
+  const lifecycle = async () => { released.push(a.id); live.delete(a.id) }
+  lifecycle[Symbol.for('cordis.effect')] = { label: `agentLoop.lifecycle(${a.id})`, children: [] }
+  const callerFiber = { _disposables: new Set([lifecycle]) }
+  const agents = {
+    get: (id) => live.get(id),
+    ctx: { fiber: { _disposables: new Set() }, registry: { _internal: new Map([['sessionController', { fibers: [callerFiber] }]]) } },
+  }
+  const originalGet = a.ctx.get.bind(a.ctx)
+  a.ctx.get = (name) => name === 'agents' ? agents : name === 'sessions' ? sessions : originalGet(name)
+
+  const deleted = await a.manager.delete(a.id, { acknowledged: true, backup: true })
+  assert.equal(deleted.deleted, true)
+  assert.deepEqual(released, [a.id])
+  await assert.rejects(() => access(a.log))
+})
+
+test('guarded delete: a running loaded conversation is still refused', async (t) => {
+  const a = await fixture(t, 'session-idle-loaded-006')
+  a.manager.hub = { catalog: { archiveState: () => ({ label: 'B', ever_saved: false, failed: 0, pending: 0, last_saved_at: null, last_saved_seq: null }) } }
+  const sessions = { get: (id) => (id === a.id ? { id: a.id } : undefined) }
+  const agents = { get: (id) => (id === a.id ? { id: a.id, status: 'running' } : undefined) }
+  const originalGet = a.ctx.get.bind(a.ctx)
+  a.ctx.get = (name) => name === 'agents' ? agents : name === 'sessions' ? sessions : originalGet(name)
+  await assert.rejects(() => a.manager.delete(a.id, { acknowledged: true, backup: true }), /正在运行或仍被宿主加载/)
+  await access(a.log)
 })
