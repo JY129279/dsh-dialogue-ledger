@@ -27,7 +27,8 @@ export const ONE_CLICK_REASON_PREFIX = '一键入库 · AI 自主审核查重'
 /**
  * Internal DSH preset for background workers. It deliberately mounts no
  * plugins: the child gets no filesystem, shell, network, session or plugin
- * tools. DSH's structured_output tool remains the only model-facing tool.
+ * tools, and no model-facing tools at all. The worker returns one JSON object
+ * as its final assistant text, which the organizer parses and validates.
  */
 export const ORGANIZER_PRESET_ID = 'dialogue-ledger-tool-free-organizer'
 export const ORGANIZER_PRIVACY_MODES = ['configured', 'local-only']
@@ -45,10 +46,11 @@ export function normalizeExecutorMode(value, fallback = 'auto') {
 }
 
 /**
- * Structured-output contracts for managed DSH subagents. They mirror the
- * model-facing JSON instructions but let the subagent runtime validate and
- * deliver a real structured value. normalizeOrganization/normalizeScreening
- * remain the authoritative application-side validators either way.
+ * JSON output contracts for managed DSH subagents. They mirror the
+ * model-facing JSON instructions; DSH 0.4 removed subagent outputSchema, so the
+ * worker is prompted to answer with one JSON object and the organizer parses
+ * the final assistant text. normalizeOrganization/normalizeScreening remain
+ * the authoritative application-side validators either way.
  */
 export const ORGANIZATION_OUTPUT_SCHEMA = {
   type: 'object',
@@ -427,8 +429,8 @@ export class LedgerOrganizer {
     // Tool isolation is a runtime property of the provider, not a prompt
     // promise. Older or external providers that cannot select a fresh preset
     // are never used for untrusted transcript processing.
-    if (provider.capabilities?.agentPreset !== true || provider.capabilities?.outputSchema === false) {
-      return { reason: `子代理提供器 ${this.subagentProvider} 不能强制使用独立无工具预设与结构化输出，已拒绝把会话原文交给它会话整理` }
+    if (provider.capabilities?.agentPreset !== true) {
+      return { reason: `子代理提供器 ${this.subagentProvider} 不能强制使用独立无工具预设，已拒绝把会话原文交给它会话整理` }
     }
     let presets
     try { presets = this.ctx.get?.('agentPresets') } catch {}
@@ -1131,7 +1133,7 @@ export class LedgerOrganizer {
     return this.#runSubagent(route, execution, request)
   }
 
-  async #runSubagent(route, execution, { system, input, key, maxTokens, outputSchema, onStart }) {
+  async #runSubagent(route, execution, { system, input, key, maxTokens, onStart }) {
     const { service, provider, parent, providerName } = execution
     const controller = new AbortController(); this.aborts.set(key, controller)
     const timeoutMs = this.#curationTimeout(key)
@@ -1156,7 +1158,6 @@ export class LedgerOrganizer {
         prompt: [{ type: 'text', text: `${system}${SUBAGENT_GUARD}\n\n${input}` }],
         agentOptions: { provider: route.provider, model: route.model, maxTokens },
       }
-      if (outputSchema && provider.capabilities?.outputSchema !== false) request.outputSchema = outputSchema
       try { activation = await service.startActivation(request) } catch (error) {
         if (controller.signal.aborted) throw aborted()
         throw error
@@ -1173,11 +1174,6 @@ export class LedgerOrganizer {
       if (!result || result.stopReason !== 'completed') {
         const reason = result?.stopReason === 'max-tokens' ? '输出达到长度上限' : result?.stopReason === 'aborted' ? '子代理已被中止' : result?.stopReason === 'refusal' ? '子代理未按要求返回结果' : (result?.diagnostic || result?.stopReason || '未知原因')
         throw new Error(`子代理整理没有完成：${one(reason, 800)}`)
-      }
-      if (result.structured !== undefined && result.structured !== null) {
-        let structured = result.structured
-        if (typeof structured === 'string') { try { structured = parseOrganizationJson(structured) } catch {} }
-        return { text: structured, meta }
       }
       const text = (Array.isArray(result.output) ? result.output : []).filter((block) => block?.type === 'text' && typeof block.text === 'string').map((block) => block.text).join('\n').trim()
       if (!text) throw new Error('子代理没有返回整理结果')

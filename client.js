@@ -1,4 +1,4 @@
-/* 逐语 · DSH 0.3 native Client half. Plain ModuleLoader factory; React comes from DSH. */
+/* 逐语 · DSH 0.4 native Client half. Plain ModuleLoader factory; React comes from DSH. */
 window.__ModuleLoader__.load({
   id: 'dsh-dialogue-ledger',
   factory(require) {

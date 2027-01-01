@@ -34,7 +34,7 @@ function fakeSubagents(handler, { limit = 8 } = {}) {
     },
   }
   const service = {
-    getProvider(name) { return name === 'spawn' ? { name, capabilities: { outputSchema: true, agentOptions: true, depthLimit: true, agentPreset: !state.disableIsolation } } : undefined },
+    getProvider(name) { return name === 'spawn' ? { name, capabilities: { agentOptions: true, depthLimit: true, agentPreset: !state.disableIsolation } } : undefined },
     rootOf(agent) { return agent?.role === 'root' ? agent : root },
     capacityOf(agent) { assert.equal(agent, root); return { running: state.forceBusy ? limit : active, limit: state.limit } },
     async startActivation(request) {
@@ -55,7 +55,7 @@ function fakeSubagents(handler, { limit = 8 } = {}) {
         Promise.resolve().then(() => handler(request, serial)).then((value) => {
           settled = true; release()
           if (value?.__result) resolve(value.result)
-          else resolve({ output: [], stopReason: 'completed', structured: value })
+          else resolve({ output: [{ type: 'text', text: typeof value === 'string' ? value : JSON.stringify(value) }], stopReason: 'completed' })
         }, (error) => { settled = true; release(); reject(error) })
       })
       return { childId: `child-${serial}`, name: `agent-${serial}`, messageId: `msg-${serial}`, result, async dispose() { disposed++; active = Math.max(0, active - 1) } }
@@ -116,7 +116,8 @@ test('auto mode really delegates automatic organization to a DSH subagent and st
     assert.equal(sub.presetDefinitions.length, 1, 'one dedicated preset is registered for all organizer workers')
     assert.equal(sub.presetDefinitions[0].id, ORGANIZER_PRESET_ID)
     assert.deepEqual(sub.presetDefinitions[0].plugins, [], 'the worker preset mounts no business-tool plugin at all')
-    assert.deepEqual(request.outputSchema, ORGANIZATION_OUTPUT_SCHEMA)
+    assert.equal(Object.hasOwn(request, 'outputSchema'), false, 'DSH 0.4 removed SubagentStartRequest.outputSchema')
+    assert.match(request.prompt[0].text, /只返回一个 JSON 对象/)
     assert.match(request.prompt[0].text, /本地对话整理器/)
     assert.match(request.prompt[0].text, /子代理执行约束/)
     assert.match(request.prompt[0].text, /无业务工具预设/)
@@ -152,8 +153,8 @@ test('subagent mode runs screening and each kept round in separate child session
     assert.equal(t.directCalls.length, 0); assert.equal(sub.calls.length, 2)
     assert.ok(sub.calls.every((request) => request.delivery === 'caller' && request.parent === sub.root && !Object.hasOwn(request, 'maxDepth')))
     assert.match(sub.calls[0].prompt[0].text, /子代理执行约束/); assert.match(sub.calls[0].prompt[0].text, /只保留长期偏好/)
-    assert.deepEqual(sub.calls[0].outputSchema, SCREENING_OUTPUT_SCHEMA)
-    assert.deepEqual(sub.calls[1].outputSchema, ORGANIZATION_OUTPUT_SCHEMA)
+    assert.ok(sub.calls.every((request) => !Object.hasOwn(request, 'outputSchema')))
+    assert.match(sub.calls[0].prompt[0].text, /只返回一个 JSON 对象/)
     const got = t.hub.catalog.getCurationRun(run.id)
     assert.equal(got.status, 'awaiting_confirmation'); assert.equal(got.executor, 'subagent')
     assert.equal(got.subagent_id, 'child-1'); assert.equal(got.subagent_name, 'agent-1')
