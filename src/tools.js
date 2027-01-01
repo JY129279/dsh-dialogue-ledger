@@ -69,7 +69,7 @@ export function createLedgerTools({ ctx, hub, config }) {
   }
 
   tools.push(tool('ledger_catalog',
-    '逐语数据库（本机已安装的对话知识库／台账，不是外部业务库）的首选入口。用户问能否访问数据库、知识库、台账、逐语或要查历史记录时，先调用本工具，不要先查插件市场或回答“没有数据库工具”。读取当前对话的调用文档：列明 AI 访问是否开启、已授权的虚拟目录、数据库暗号（code）、说明与关键词，不暴露真实磁盘路径。再用 ledger_browse 按暗号逐层查找；不要猜文件位置。',
+    '逐语数据库（本机已安装的对话知识库／台账，不是外部业务库）的调用文档。用户问能否访问数据库或要查历史记录时先调用本工具，不要先查插件市场或回答“没有数据库工具”。读取当前对话的调用文档：列明 AI 访问是否开启、已授权的虚拟目录、数据库暗号（code）、说明与关键词，不暴露真实磁盘路径。新对话若已有逐语快照并列出目标库，可直接按快照中的暗号检索；不确定权限、范围或目标库时先读本工具。不要猜文件位置。',
     { max_chars: { type: 'integer', minimum: 1024, maximum: 40000, description: '输出字符上限。' } },
     async (_args, exec) => hub.guide(await ready(exec)), 24000))
 
@@ -91,7 +91,7 @@ export function createLedgerTools({ ctx, hub, config }) {
     }, async (args, exec) => hub.readRound(await ready(exec), String(args.round_id ?? ''), args.layers ?? ['summary']), 36000))
 
   tools.push(tool('ledger_search',
-    '关键词兜底检索，仅在目录逐层查找没有找到合适卡片时使用。只在当前对话获授权的数据库内搜索；可按目录或数据库暗号缩小范围。多个空格分隔词为 AND；返回轻量卡片，再按需 ledger_read 所需层。',
+    '按主题关键词检索逐语数据库。已有明确主题和授权库暗号（如系统快照所列）时可直接调用，不必先逐层浏览；不确定授权范围或目标库时才先调用 ledger_catalog。只在当前对话获授权的数据库内搜索；可按目录或数据库暗号缩小范围。多个空格分隔词为 AND；返回轻量卡片，再按需 ledger_read 所需层。',
     {
       query: { type: 'string', description: '关键词或主题；留空会列出允许范围内最近的卡片。' },
       code: { type: 'string', description: '可选；目录或数据库暗号。' },

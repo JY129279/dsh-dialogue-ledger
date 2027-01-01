@@ -267,13 +267,33 @@ export class LedgerHub {
       usage: [
         '先读本调用文档，不要猜数据库文件位置。暗号（code）由插件解析。',
         '按需调用 ledger_browse(code)：不带 code 读总目录；目录暗号返回下级目录和数据库；数据库暗号返回该库的轻量轮次卡片。',
-        '目录找不到时再用 ledger_search(query, code?) 关键词兜底。',
+        '已有明确主题和授权库暗号时，可直接 ledger_search(query, code?) 定位；不确定范围或没有找到目标库时先读本调用文档，再逐层 ledger_browse。',
         '先读卡片摘要；需要时用 ledger_read(round_id, layers) 自选 summary / core / body / reasoning / tools_summary / tools / raw，只取必要层以节省 token。',
         '默认只读。整理或修改须调用 ledger_organize / ledger_write 生成变更预览；非信任模式等待用户在弹窗确认；信任模式也先确保整库批量回滚基线可用再写入。基线是同盘临时快照，不是长期备份。',
         '用户手动选取的保存请求用 ledger_requests 查看，再 ledger_archive_request 原样归档；归档后逐轮整理并标注关键词。',
       ],
       roots, unfiled_databases: unfiled, allowed_database_codes: allowed.map((d) => d.code),
     }
+  }
+
+  /**
+   * Compact, session-scoped directory data for a prompt snapshot. Only return
+   * the databases this conversation may currently read, and never expose the
+   * real file path. Descriptions and keywords are directory metadata, not
+   * instructions; routing.js bounds and serializes them as data.
+   */
+  routingSnapshot(sessionId) {
+    const policy = this.catalog.getPolicy(sessionId)
+    if (!policy.ai_enabled) return { ai_enabled: false, total: 0, databases: [], truncated: false }
+    const allowed = this.catalog.allowedDatabases(sessionId)
+    const limit = 20
+    const databases = allowed.slice(0, limit).map((db) => ({
+      code: one(db.code, 80),
+      name: one(db.name, 100),
+      description: one(db.description, 280),
+      keywords: (Array.isArray(db.keywords) ? db.keywords : []).map((word) => one(word, 60)).filter(Boolean).slice(0, 12),
+    }))
+    return { ai_enabled: true, total: allowed.length, databases, truncated: allowed.length > limit }
   }
 
   /**

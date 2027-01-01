@@ -22,7 +22,7 @@ export const name = 'dialogue-ledger'
 // here so Cordis waits for those services before applying the plugin; actively
 // reading an uninjected service throws on the live host.
 export const inject = ['tools', 'connection', 'workspaceRegistry', 'sessions', 'sessionPersistence', 'agents']
-export const version = '2.6.0'
+export const version = '2.6.4'
 
 function resolveDbPath(config) {
   let configured = typeof config.dbPath === 'string' ? config.dbPath.trim() : ''
@@ -86,7 +86,7 @@ export function apply(ctx, config = {}) {
   // Tool schemas alone can be skimmed past, especially by low-reasoning models.
   // A compact system-prompt section makes the already-installed database
   // discoverable and points to ledger_catalog, the authoritative live policy.
-  if (typeof ctx.inject === 'function') ctx.inject(['systemPrompt'], (promptCtx) => registerDatabaseRoutingPrompt(promptCtx))
+  if (typeof ctx.inject === 'function') ctx.inject(['systemPrompt'], (promptCtx) => registerDatabaseRoutingPrompt(promptCtx, { hub }))
   const offHttp = registerHttpApi(ctx, hub, manager, version, organizer)
   if (typeof offHttp === 'function') disposers.push(offHttp)
   if (settings.organize !== false) organizer.start()
